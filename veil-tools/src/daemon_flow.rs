@@ -108,7 +108,10 @@ fn stop_child(mut child: Child) {
 
 #[cfg(target_os = "linux")]
 pub fn send_raw_frame_on_iface(iface: &str, hex_frame: &str) -> Result<()> {
-    ensure!(hex_frame.len() % 2 == 0, "hex frame must have even length");
+    ensure!(
+        hex_frame.len().is_multiple_of(2),
+        "hex frame must have even length"
+    );
     let mut frame = Vec::with_capacity(hex_frame.len() / 2);
     for i in (0..hex_frame.len()).step_by(2) {
         let byte = u8::from_str_radix(&hex_frame[i..i + 2], 16)?;

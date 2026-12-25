@@ -1,7 +1,7 @@
 //! Daemon TLS consumes a read-only node bundle. No CA private key or certificate
 //! generation is linked into this path. The offline issuer is a separate tool.
 use crate::domain::{FixedConfiguration, SigningContext};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use rustls::{
     client::danger::ServerCertVerifier,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
@@ -12,8 +12,42 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
 };
+
+/// Server-side BSISA defense-activation telemetry counters.
+/// Proves that configured mTLS QUIC defenses actually fire under attack
+/// rather than remaining "declared-but-silent".
+#[derive(Debug, Default)]
+pub struct BsisaTransportCounters {
+    pub require_quic_retry: AtomicBool,
+    pub handshakes_accepted: AtomicU64,
+    pub handshakes_rejected: AtomicU64,
+    pub retry_challenges_sent: AtomicU64,
+    pub retry_validated_handshakes: AtomicU64,
+    pub peer_revoked_rejected: AtomicU64,
+    pub peer_identity_rejected: AtomicU64,
+    pub connections_refused_capacity: AtomicU64,
+}
+
+impl BsisaTransportCounters {
+    pub fn snapshot_lines(&self) -> String {
+        format!(
+            "quic_zero_rtt_enabled=false\nquic_require_retry={}\nbsisa_handshakes_accepted={}\nbsisa_handshakes_rejected={}\nbsisa_retry_challenges_sent={}\nbsisa_retry_validated={}\nbsisa_peer_revoked_rejected={}\nbsisa_peer_identity_rejected={}\nbsisa_connections_refused={}\n",
+            self.require_quic_retry.load(Ordering::Relaxed),
+            self.handshakes_accepted.load(Ordering::Relaxed),
+            self.handshakes_rejected.load(Ordering::Relaxed),
+            self.retry_challenges_sent.load(Ordering::Relaxed),
+            self.retry_validated_handshakes.load(Ordering::Relaxed),
+            self.peer_revoked_rejected.load(Ordering::Relaxed),
+            self.peer_identity_rejected.load(Ordering::Relaxed),
+            self.connections_refused_capacity.load(Ordering::Relaxed),
+        )
+    }
+}
 
 pub fn fingerprint(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes)
@@ -77,6 +111,7 @@ pub struct NodeTls {
     verifier: Arc<rustls::client::WebPkiServerVerifier>,
     server: quinn::ServerConfig,
     client: quinn::ClientConfig,
+    counters: Arc<BsisaTransportCounters>,
     pub certificate_sha256: String,
 }
 
@@ -129,12 +164,18 @@ impl NodeTls {
         // Validate both EKUs, time, chain and the exact configured local name
         // before opening WAL, attaching XDP, or accepting any connections.
         client_verifier.verify_client_cert(&cert, &[], UnixTime::now())?;
-        let server_crypto = rustls::ServerConfig::builder()
+        let mut server_crypto = rustls::ServerConfig::builder()
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(vec![cert.clone()], key.clone_key())?;
-        let client_crypto = rustls::ClientConfig::builder()
+        // Explicit 0-RTT anti-replay enforcement (RFC 9001 §9.2 / BSISA).
+        server_crypto.max_early_data_size = 0;
+        server_crypto.send_half_rtt_data = false;
+
+        let mut client_crypto = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_client_auth_cert(vec![cert.clone()], key)?;
+        client_crypto.enable_early_data = false;
+
         let server = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)?,
         ));
@@ -148,10 +189,21 @@ impl NodeTls {
             verifier,
             server,
             client,
+            counters: Arc::new(BsisaTransportCounters::default()),
             certificate_sha256: fingerprint(&cert),
         };
         tls.verify_certificates(&[cert], node_id)?;
         Ok(tls)
+    }
+
+    pub fn counters(&self) -> Arc<BsisaTransportCounters> {
+        self.counters.clone()
+    }
+
+    pub fn set_require_retry(&self, enabled: bool) {
+        self.counters
+            .require_quic_retry
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn peer_name(&self, node_id: &str) -> Result<String> {
@@ -165,15 +217,38 @@ impl NodeTls {
     pub fn verify_certificates(&self, certs: &[CertificateDer<'_>], node_id: &str) -> Result<()> {
         // Direct root-issued leaves only. Keeping this profile explicit avoids
         // accidentally treating an intermediate as an identity certificate.
-        ensure!(certs.len() == 1, "Expected one node leaf certificate");
-        ensure!(
-            !self.revoked.contains(&fingerprint(&certs[0])),
-            "TLS certificate is locally revoked"
-        );
-        let name = ServerName::try_from(self.peer_name(node_id)?)?;
-        self.verifier
-            .verify_server_cert(&certs[0], &[], &name, &[], UnixTime::now())
-            .context("TLS certificate does not authenticate configured node/context")?;
+        if certs.len() != 1 {
+            self.counters
+                .peer_identity_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("Expected one node leaf certificate");
+        }
+        if self.revoked.contains(&fingerprint(&certs[0])) {
+            self.counters
+                .peer_revoked_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("TLS certificate is locally revoked");
+        }
+        let peer_name = match self.peer_name(node_id) {
+            Ok(name) => name,
+            Err(err) => {
+                self.counters
+                    .peer_identity_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+        let name = ServerName::try_from(peer_name)?;
+        if let Err(err) =
+            self.verifier
+                .verify_server_cert(&certs[0], &[], &name, &[], UnixTime::now())
+        {
+            self.counters
+                .peer_identity_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(anyhow::Error::new(err)
+                .context("TLS certificate does not authenticate configured node/context"));
+        }
         Ok(())
     }
 

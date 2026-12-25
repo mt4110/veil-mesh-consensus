@@ -35,7 +35,7 @@ impl AttachMode {
 const MAX_FEATURES: usize = 256;
 const NAME_LEN: usize = 32;
 const ETH_SS_FEATURES: u32 = 4;
-const SIOCETHTOOL: libc::c_ulong = 0x8946;
+const SIOCETHTOOL: libc::Ioctl = 0x8946;
 const GSSET_INFO: u32 = 0x37;
 const GSTRINGS: u32 = 0x1b;
 const GFEATURES: u32 = 0x3a;

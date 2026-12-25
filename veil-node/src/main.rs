@@ -184,6 +184,10 @@ struct Args {
     #[arg(long)]
     tui_demo: bool,
 
+    /// Enforce cryptographic QUIC Retry address validation before completing incoming handshakes
+    #[arg(long)]
+    require_quic_retry: bool,
+
     /// Internal pure-Rust UDP flood generator for isolated `ns-veil-rogue` TUI demos
     #[arg(long, hide = true)]
     rogue_udp_flood: bool,
@@ -508,6 +512,7 @@ async fn main() -> Result<()> {
         .enable_persistence(wal_store)
         .map_err(anyhow::Error::msg)?;
 
+    tls.set_require_retry(args.require_quic_retry);
     let endpoint = tls.make_endpoint(args.listen)?;
     let state = Arc::new(Mutex::new(consensus_state));
     let control_path = if let Some(path) = args.control_socket {
@@ -524,8 +529,11 @@ async fn main() -> Result<()> {
     let control_listener = infra::local_control::bind(&control_path)?;
     info!(path = %control_path.display(), "Owner-only local control socket");
     let control_state = state.clone();
-    let mut control_task =
-        tokio::spawn(infra::local_control::serve(control_listener, control_state));
+    let mut control_task = tokio::spawn(infra::local_control::serve_with_counters(
+        control_listener,
+        control_state,
+        Some(tls.counters()),
+    ));
     let mut driver_task = tokio::spawn(infra::daemon::run(
         endpoint.clone(),
         state.clone(),
@@ -566,9 +574,26 @@ async fn main() -> Result<()> {
             }
         };
         let Ok(slot) = connections.clone().try_acquire_owned() else {
+            tls.counters()
+                .connections_refused_capacity
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             incoming.refuse();
             continue;
         };
+        if args.require_quic_retry && !incoming.remote_address_validated() && incoming.may_retry() {
+            tls.counters()
+                .retry_challenges_sent
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Err(err) = incoming.retry() {
+                warn!(error = %err, "Incoming QUIC Retry token send failed");
+            }
+            continue;
+        }
+        if incoming.remote_address_validated() {
+            tls.counters()
+                .retry_validated_handshakes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let node_id = args.node_id.clone();
         let state = state.clone();
         let tls = tls.clone();
@@ -576,6 +601,9 @@ async fn main() -> Result<()> {
             let _slot = slot;
             match tokio::time::timeout(Duration::from_secs(2), incoming).await {
                 Ok(Ok(conn)) => {
+                    tls.counters()
+                        .handshakes_accepted
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Err(err) =
                         handle_authenticated_connection(conn, &node_id, state, tls).await
                     {
@@ -583,6 +611,9 @@ async fn main() -> Result<()> {
                     }
                 }
                 result => {
+                    tls.counters()
+                        .handshakes_rejected
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     warn!(error = ?result, "Incoming QUIC mTLS handshake failed or timed out")
                 }
             }
