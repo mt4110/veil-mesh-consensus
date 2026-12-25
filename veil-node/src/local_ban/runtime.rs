@@ -425,6 +425,7 @@ async fn sweep_loop(
         .await?;
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     iface: String,
     object: String,

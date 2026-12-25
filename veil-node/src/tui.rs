@@ -48,7 +48,7 @@ pub enum RogueStatus {
 
 impl RogueAttackProcess {
     /// OS 上に攻撃プロセスを実際に spawn して本物の PID を取得する
-    /// - Linux で `ns-veil-rogue` が存在する場合は、実際に `10.99.0.66 -> 10.99.0.1:9999` へ秒間 1000 パケットの UDP Flood を撃ち込む Python プロセスを起動する
+    /// - Linux で `ns-veil-rogue` が存在する場合は、自身の純 Rust バイナリを `--rogue-udp-flood` で起動し `10.99.0.66 -> 10.99.0.1:9999` へ UDP Flood を撃ち込む
     /// - それ以外の環境では安全な `sleep 300` プロセスを起動する
     pub fn spawn_mock(attacker_ip: Ipv4Addr, target_node: &str, attack_type: &str) -> Result<Self> {
         let has_netns = Command::new("ip")
@@ -61,15 +61,11 @@ impl RogueAttackProcess {
             .unwrap_or(false);
 
         let child = if has_netns {
+            let current_exe = std::env::current_exe()?;
             Command::new("ip")
-                .args([
-                    "netns",
-                    "exec",
-                    "ns-veil-rogue",
-                    "python3",
-                    "-c",
-                    "import socket,time; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); p=b'VEIL_ROGUE_FLOOD_'*40\nwhile True:\n s.sendto(p,('10.99.0.1',9999)); time.sleep(0.001)",
-                ])
+                .args(["netns", "exec", "ns-veil-rogue"])
+                .arg(current_exe)
+                .arg("--rogue-udp-flood")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

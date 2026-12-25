@@ -59,7 +59,9 @@ impl Features {
         );
         let mut seen = BTreeSet::new();
         let names = names
-            .chunks_exact(NAME_LEN)
+            .as_chunks::<NAME_LEN>()
+            .0
+            .iter()
             .map(|b| {
                 let end = b
                     .iter()
@@ -80,8 +82,8 @@ impl Features {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             names,
-            wanted: blocks.chunks_exact(4).map(|b| b[1]).collect(),
-            active: blocks.chunks_exact(4).map(|b| b[2]).collect(),
+            wanted: blocks.as_chunks::<4>().0.iter().map(|b| b[1]).collect(),
+            active: blocks.as_chunks::<4>().0.iter().map(|b| b[2]).collect(),
         })
     }
     fn admit(&self) -> Result<()> {

@@ -6,6 +6,9 @@
 assets/demo.mp4
 *.qcow2
 *.sock
+.DS_Store
+__pycache__/
+
 
 
 

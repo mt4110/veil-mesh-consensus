@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "veil-common",
     "veil-node",
+    "veil-tools",
     "xtask",
 ]
 # veil-ebpf is built via `cargo run -p xtask -- build-ebpf` targeting bpfel-unknown-none
