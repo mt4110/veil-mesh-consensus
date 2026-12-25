@@ -1,0 +1,8 @@
+//! Pure-Rust operational, PKI provisioning, verification, and contract tools
+//! for `veil-mesh-consensus`. Zero Python dependencies.
+
+pub mod contracts;
+pub mod daemon_flow;
+pub mod nix_rebuild;
+pub mod pki;
+pub mod wal_check;

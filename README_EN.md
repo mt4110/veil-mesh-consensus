@@ -1,21 +1,27 @@
-# DEVELOPMENT DISCONTINUED — veil-mesh-consensus
+# veil-mesh-consensus (Revived 2026-12-25 — Pure Rust)
 
-**Preservation update (2026-10-28):** Later local implementation and trial records have been included in main for historical preservation after development ended. The earlier public-code static review targets `0c58d7179f0616b92893176d24a697330791f503`. Inclusion does not establish fresh runtime validation of the full code or resume development. See the [preserved local document](docs/history/local-final/README_EN.md) and [closure record](docs/PROJECT_CLOSURE.md).
+> [!NOTE]
+> **Unarchived and revived on December 25, 2026 as the core mTLS QUIC + BFT + Aya eBPF engine for Veil Phase 2 (Lv 6).**  
+> This repository remains an active research and verification codebase; do not deploy unverified configurations into production.
 
-> [!CAUTION]
-> **Development ended on October 27, 2026. This repository preserves experimental research. Production deployment is not recommended.**
->
-> **No further maintenance, features, or security fixes are planned. The GitHub repository is retained as a read-only archive.**
+## Why development resumed (2026-12-25)
 
-## Why development ended
+In October 2026, development was paused because deploying a standalone autonomous BAN mesh across general managed clouds incurred kernel/NIC/driver overhead that was not justified for a single-purpose tool.
 
-- The original goal was cooperative defense across servers without allowing one compromised server to cause unjustified blocking on healthy peers. Practical fulfillment of that goal was not demonstrated. The later single-host manual temporary-BAN tool does not fulfill it.
-- Privileged operations and dependencies on kernels, NICs, drivers, and cloud runtimes impose deployment and maintenance costs. Benefits sufficient to justify those costs over existing alternatives were not demonstrated.
-- Isolated tests and selected-host successes and failures remain research evidence. General cloud compatibility and safe public-site pilot acceptance were not achieved. Further development and paid experiments have ended.
+In December 2026, Veil Phase 1 (`veil-arena v0.7.0`, `veil-warden v0.2.0`, `veil-tell v0.7.1`, Lv 1–5) validated deterministic single-host Linux multi-layer defense under fault injection. That validation exposed the exact next research frontier:
 
-This is not a claim that all software requiring sudo is inappropriate or that GCP and AWS prohibit eBPF in general. The decision concerns this project's goal, implementation, deployment burden, and demonstrated benefits.
+1. **Breaking single-host `root` compromise and the Zero-Trust signing paradox**: Running all `3f+1` BFT validators on a single host's loopback allows a single host-`root` adversary to seize all keys. Defeating control-plane CA single points of failure (split-view) and Endpoint-Substitution Relay (ESR) across **physically separated hosts, isolated VMs, and Kubernetes Pods** requires real cross-host **mTLS QUIC + `3f+1` BFT consensus**.
+2. **Kernel enforcement for QUIC (`UDP/443`) and covert channels**: TCP-only eBPF leaves UDP/443 and DNS exfiltration open, making **Linux eBPF (`aya`)** paired with strict mTLS QUIC boundaries essential.
 
-Code, history, existing uncommitted work, and local trial evidence are preserved. The GitHub code is not identical to later local changes and trial records. **The instructions, designs, and roadmaps are historical records. See the [validation status and public-code evidence](docs/VALIDATION_STATUS.md) (Japanese) for implemented, simulated, unverified and unmet scopes. They are not deployment recommendations or plans to resume development.**
+Because this repository already implements **`quinn` + `rustls` (offline-CA mTLS with config-digest-bound SAN verification in `node_tls.rs` and `quic_mtls.rs`), two-phase BFT `QuorumCertificate`, WAL persistence, and `aya` Linux eBPF**, it was unarchived to serve as the Phase 2 core engine.
+
+### Phase 0 revival milestone (Pure Rust, zero Python)
+
+- Removed all Python files and runtime invocations (`0` `.py` files across the repository; replaced `python3` UDP flood spawning in `veil-node/src/tui.rs` with native Rust `--rogue-udp-flood`).
+- Consolidated offline TLS PKI provisioning and preflight checks, WAL startup/lock/recovery checks, 4-node mTLS QUIC + BFT acceptance checks, isolated vendored rebuild orchestration, and USTAR package / namespace / `nft-boundary` contract verification into the new pure-Rust workspace crate **`veil-tools`**.
+- Next milestones (M1+): explicit 0-RTT rejection, active BSISA QUIC defense verification, and heterogeneous 4-host (`x86_64` + `aarch64`) mTLS QUIC BFT validation.
+
+Historical October 2026 closure records remain preserved in [docs/history/local-final/README_EN.md](docs/history/local-final/README_EN.md) and [docs/PROJECT_CLOSURE.md](docs/PROJECT_CLOSURE.md).
 
 ---
 

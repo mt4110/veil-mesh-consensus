@@ -37,7 +37,7 @@ use usecase::ConsensusState;
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "veil-node",
-    group(clap::ArgGroup::new("operation").args(["init_approver", "approve_ban_ip", "approve_unban_ip", "submit_approval", "init_key", "init_state", "print_tls_name", "check_tls", "bypass_local", "ban_ip", "request_ban_ip", "status_local", "tui", "tui_demo"]).multiple(false)),
+    group(clap::ArgGroup::new("operation").args(["init_approver", "approve_ban_ip", "approve_unban_ip", "submit_approval", "init_key", "init_state", "print_tls_name", "check_tls", "bypass_local", "ban_ip", "request_ban_ip", "status_local", "tui", "tui_demo", "rogue_udp_flood"]).multiple(false)),
     about = "veil-mesh-consensus QUIC & eBPF node daemon (Clean Architecture)"
 )]
 struct Args {
@@ -183,6 +183,10 @@ struct Args {
     /// Run automated TUI demo scenario and exit
     #[arg(long)]
     tui_demo: bool,
+
+    /// Internal pure-Rust UDP flood generator for isolated `ns-veil-rogue` TUI demos
+    #[arg(long, hide = true)]
+    rogue_udp_flood: bool,
 }
 
 fn daemon_configuration(args: &Args) -> Result<domain::FixedConfiguration> {
@@ -231,6 +235,15 @@ async fn main() -> Result<()> {
 
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args = Args::parse();
+
+    if args.rogue_udp_flood {
+        let sock = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let payload = b"VEIL_ROGUE_FLOOD_".repeat(40);
+        loop {
+            let _ = sock.send_to(&payload, "10.99.0.1:9999");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     if args.init_approver {
         let path = args.approval_key_file.as_deref().expect("clap key");
