@@ -436,7 +436,7 @@ pub fn init_bundle(
         quote_payload: None,
     };
 
-    let honest_dyn = measure_local_dynamic_layer(pod_uid.or(Some("pod-b-honest-uid")));
+    let honest_dyn = measure_local_dynamic_layer(pod_uid);
     let server_pk: [u8; 32] = server_ed.public_key().as_ref().try_into().unwrap();
     let honest_attestation = WorkloadAttestation {
         workload_id: workload_id.to_string(),
@@ -1581,6 +1581,76 @@ mod tests {
             assert_eq!(res.unacknowledged_releases, 3);
             assert_eq!(res.accepted, 0);
             assert_eq!(res.rejected, 0);
+        });
+    }
+
+    #[test]
+    fn omitted_pod_uid_uses_matching_default_resolution_for_init_and_server() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "veil-m2-default-pod-uid-{}-{stamp}",
+            std::process::id()
+        ));
+        let _guard = TempGuard(dir.clone());
+
+        // Both init and honest server omit pod_uid (None) in the same environment.
+        let public = init_bundle(
+            &dir,
+            "veil-m2-default-uid",
+            "service-b.m2.veil.invalid",
+            "pod-b",
+            None,
+        )
+        .expect("init_bundle");
+        let (_, secrets) = load_bundles(&dir).expect("load");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+
+            let srv_task = tokio::spawn(async move {
+                run_server_async(public, secrets, addr, ServerVariant::Honest, 2, None)
+                    .await
+                    .unwrap()
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            let (p, s) = load_bundles(&dir).unwrap();
+            let res = run_client_async(
+                p,
+                s,
+                addr,
+                ClientMode::BftTlslatchGated,
+                "default-pod-uid-match",
+                2,
+                "pod-b",
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.accepted, 2);
+            assert_eq!(res.rejected, 0);
+            assert_eq!(
+                res.payload_bytes_released,
+                2 * SYNTHETIC_PAYLOAD.len() as u64
+            );
+
+            let stats = srv_task.await.unwrap();
+            assert_eq!(stats["proofs_refused_runtime_mismatch"].as_u64(), Some(0));
+            assert_eq!(
+                stats["received_bytes"].as_u64(),
+                Some(2 * SYNTHETIC_PAYLOAD.len() as u64)
+            );
         });
     }
 }
