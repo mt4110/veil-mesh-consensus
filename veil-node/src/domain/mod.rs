@@ -15,3 +15,6 @@ pub use checkpoint::*;
 
 pub mod authorization;
 pub use authorization::*;
+
+pub mod attestation;
+pub use attestation::*;

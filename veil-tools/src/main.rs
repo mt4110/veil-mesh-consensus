@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::PathBuf};
-use veil_tools::{contracts, daemon_flow, nix_rebuild, pki, quic_audit, wal_check};
+use veil_tools::{contracts, daemon_flow, m2_paradox, nix_rebuild, pki, quic_audit, wal_check};
 
 #[derive(Parser)]
 #[command(
@@ -82,6 +82,11 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         rounds: u32,
     },
+    /// M2 signature paradox harness (Mazu split-view, dstack-capsule dynamic layer, TLSLatch ESR)
+    M2Paradox {
+        #[command(subcommand)]
+        op: M2ParadoxOp,
+    },
     /// Build or verify a strict USTAR trial archive against a pinned catalog
     Package {
         #[command(subcommand)]
@@ -134,6 +139,60 @@ enum PkiOp {
     Inspect {
         #[arg(long)]
         certificate: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum M2ParadoxOp {
+    Init {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "veil-m2-cluster")]
+        cluster_id: String,
+        #[arg(long, default_value = "service-b.m2.veil.invalid")]
+        server_name: String,
+        #[arg(long, default_value = "pod-b")]
+        workload_id: String,
+        #[arg(long)]
+        pod_uid: Option<String>,
+    },
+    Server {
+        #[arg(long)]
+        bundle_dir: PathBuf,
+        #[arg(long)]
+        bind: SocketAddr,
+        #[arg(long, default_value = "honest")]
+        variant: String,
+        #[arg(long, default_value_t = 0)]
+        max_connections: u32,
+        #[arg(long)]
+        pod_uid: Option<String>,
+    },
+    EsrProxy {
+        #[arg(long)]
+        bundle_dir: PathBuf,
+        #[arg(long)]
+        bind: SocketAddr,
+        #[arg(long)]
+        upstream: SocketAddr,
+        #[arg(long, default_value_t = 0)]
+        max_connections: u32,
+        #[arg(long)]
+        use_server_tls_cert: bool,
+    },
+    Client {
+        #[arg(long)]
+        bundle_dir: PathBuf,
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long, default_value = "bft-tlslatch")]
+        mode: String,
+        #[arg(long, default_value = "m2-probe")]
+        scenario: String,
+        #[arg(long, default_value_t = 5)]
+        rounds: u32,
+        #[arg(long)]
+        expected_workload_id: Option<String>,
     },
 }
 
@@ -279,6 +338,87 @@ fn main() -> Result<()> {
                 "one or more BSISA QUIC audit probes failed"
             );
         }
+        Commands::M2Paradox { op } => match op {
+            M2ParadoxOp::Init {
+                out,
+                cluster_id,
+                server_name,
+                workload_id,
+                pod_uid,
+            } => {
+                let pub_b = m2_paradox::init_bundle(
+                    &out,
+                    &cluster_id,
+                    &server_name,
+                    &workload_id,
+                    pod_uid.as_deref(),
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": "initialized",
+                        "out": out.display().to_string(),
+                        "cluster_id": pub_b.cluster_id,
+                        "server_name": pub_b.server_name,
+                        "quorum": pub_b.quorum,
+                        "validators": pub_b.validators.len(),
+                    }))?
+                );
+            }
+            M2ParadoxOp::Server {
+                bundle_dir,
+                bind,
+                variant,
+                max_connections,
+                pod_uid,
+            } => {
+                let v = match variant.as_str() {
+                    "honest" => m2_paradox::ServerVariant::Honest,
+                    "split-view" => m2_paradox::ServerVariant::SplitView,
+                    "colocated" => m2_paradox::ServerVariant::ColocatedImpersonator,
+                    _ => anyhow::bail!("variant must be honest | split-view | colocated"),
+                };
+                m2_paradox::run_server(&bundle_dir, bind, v, max_connections, pod_uid.as_deref())?;
+            }
+            M2ParadoxOp::EsrProxy {
+                bundle_dir,
+                bind,
+                upstream,
+                max_connections,
+                use_server_tls_cert,
+            } => {
+                m2_paradox::run_esr_proxy(
+                    &bundle_dir,
+                    bind,
+                    upstream,
+                    max_connections,
+                    use_server_tls_cert,
+                )?;
+            }
+            M2ParadoxOp::Client {
+                bundle_dir,
+                target,
+                mode,
+                scenario,
+                rounds,
+                expected_workload_id,
+            } => {
+                let m = match mode.as_str() {
+                    "naive-tls" => m2_paradox::ClientMode::NaiveTls,
+                    "bft-tlslatch" => m2_paradox::ClientMode::BftTlslatchGated,
+                    _ => anyhow::bail!("mode must be naive-tls | bft-tlslatch"),
+                };
+                let res = m2_paradox::run_client(
+                    &bundle_dir,
+                    target,
+                    m,
+                    &scenario,
+                    rounds,
+                    expected_workload_id.as_deref(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        },
         Commands::Package { op } => {
             let modes = default_trial_modes();
             match op {
