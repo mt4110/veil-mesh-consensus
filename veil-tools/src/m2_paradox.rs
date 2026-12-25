@@ -1104,46 +1104,69 @@ async fn run_client_async(
                 // I/O with `round_deadline` so a stalling peer cannot discard prior rounds.
                 match tokio::time::timeout_at(round_deadline, conn.open_bi()).await {
                     Ok(Ok((mut send, mut recv))) => {
-                        let mut msg = Vec::with_capacity(8 + SYNTHETIC_PAYLOAD.len());
-                        msg.extend_from_slice(b"PAYLOAD:");
+                        const PAYLOAD_PREFIX: &[u8] = b"PAYLOAD:";
+                        let mut msg =
+                            Vec::with_capacity(PAYLOAD_PREFIX.len() + SYNTHETIC_PAYLOAD.len());
+                        msg.extend_from_slice(PAYLOAD_PREFIX);
                         msg.extend_from_slice(SYNTHETIC_PAYLOAD);
-                        match tokio::time::timeout_at(round_deadline, send.write_all(&msg)).await {
-                            Err(_) => {
-                                unacknowledged_releases += 1;
-                                if sample_reason.is_none() {
-                                    sample_reason = Some("payload_write_timeout".to_string());
+
+                        let mut written = 0usize;
+                        let mut write_err: Option<String> = None;
+                        while written < msg.len() {
+                            match tokio::time::timeout_at(
+                                round_deadline,
+                                send.write(&msg[written..]),
+                            )
+                            .await
+                            {
+                                Ok(Ok(n)) if n > 0 => {
+                                    written += n;
+                                }
+                                Ok(Ok(_)) => {
+                                    write_err = Some("payload_write_zero_progress".to_string());
+                                    break;
+                                }
+                                Ok(Err(err)) => {
+                                    write_err = Some(format!("payload_write_failed: {err}"));
+                                    break;
+                                }
+                                Err(_) => {
+                                    write_err = Some("payload_write_timeout".to_string());
+                                    break;
                                 }
                             }
-                            Ok(Err(err)) => {
+                        }
+
+                        let released_this_round =
+                            written.saturating_sub(PAYLOAD_PREFIX.len()) as u64;
+                        payload_bytes_released += released_this_round;
+
+                        if let Some(reason) = write_err {
+                            if released_this_round > 0 {
                                 unacknowledged_releases += 1;
-                                if sample_reason.is_none() {
-                                    sample_reason = Some(format!("payload_write_failed: {err}"));
-                                }
+                            } else {
+                                rejected += 1;
                             }
-                            Ok(Ok(())) => {
-                                payload_bytes_released += SYNTHETIC_PAYLOAD.len() as u64;
-                                if let Err(err) = send.finish() {
-                                    unacknowledged_releases += 1;
-                                    if sample_reason.is_none() {
-                                        sample_reason =
-                                            Some(format!("payload_finish_failed: {err}"));
-                                    }
-                                } else {
-                                    let ack_ok = tokio::time::timeout_at(
-                                        round_deadline,
-                                        recv.read_to_end(128),
-                                    )
+                            if sample_reason.is_none() {
+                                sample_reason = Some(reason);
+                            }
+                        } else if let Err(err) = send.finish() {
+                            unacknowledged_releases += 1;
+                            if sample_reason.is_none() {
+                                sample_reason = Some(format!("payload_finish_failed: {err}"));
+                            }
+                        } else {
+                            let ack_ok =
+                                tokio::time::timeout_at(round_deadline, recv.read_to_end(128))
                                     .await
                                     .ok()
                                     .and_then(Result::ok)
                                     .is_some_and(|ack| ack == b"ACK_PAYLOAD");
-                                    if ack_ok {
-                                        accepted += 1;
-                                        rtts_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-                                    } else {
-                                        unacknowledged_releases += 1;
-                                    }
-                                }
+                            if ack_ok {
+                                accepted += 1;
+                                rtts_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                            } else {
+                                unacknowledged_releases += 1;
                             }
                         }
                     }
@@ -1908,6 +1931,88 @@ mod tests {
             assert_eq!(
                 naive.sample_rejection_reason.as_deref(),
                 Some("payload_open_bi_timeout")
+            );
+        });
+    }
+
+    #[test]
+    fn accounts_for_partial_payload_bytes_on_write_timeout() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "veil-m2-partial-write-{}-{stamp}",
+            std::process::id()
+        ));
+        let _guard = TempGuard(dir.clone());
+
+        let public = init_bundle(
+            &dir,
+            "veil-m2-partial-write",
+            "service-b.m2.veil.invalid",
+            "pod-b",
+            Some("pod-b-uid"),
+        )
+        .expect("init_bundle");
+        let (_, secrets) = load_bundles(&dir).expect("load");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let mut srv_cfg = build_server_config(
+                &public.ca_cert_der,
+                &public.server_cert_der,
+                &secrets.server_tls_key_der,
+            )
+            .unwrap();
+            let mut transport = quinn::TransportConfig::default();
+            // Grant stream credit for `PAYLOAD:` (8 B) + 12 B of synthetic payload only,
+            // then stall without reading so the client times out mid-write.
+            transport.stream_receive_window(20u32.into());
+            transport.receive_window(20u32.into());
+            srv_cfg.transport_config(Arc::new(transport));
+
+            let endpoint =
+                quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+
+            let srv_task = tokio::spawn(async move {
+                if let Some(inc) = endpoint.accept().await {
+                    if let Ok(conn) = inc.await {
+                        if let Ok((_send, _recv)) = conn.accept_bi().await {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                        }
+                    }
+                }
+                endpoint.close(0u32.into(), b"partial-write-done");
+            });
+
+            let res = run_client_async(
+                public,
+                secrets,
+                addr,
+                ClientMode::NaiveTls,
+                "partial-write-timeout",
+                1,
+                "pod-b",
+            )
+            .await
+            .expect("partial write timeout must return M2AuditResult");
+            srv_task.abort();
+
+            assert_eq!(res.accepted, 0);
+            assert_eq!(res.unacknowledged_releases, 1);
+            assert_eq!(res.rejected, 0);
+            assert_eq!(res.payload_bytes_released, 12);
+            assert_eq!(
+                res.sample_rejection_reason.as_deref(),
+                Some("payload_write_timeout")
             );
         });
     }
