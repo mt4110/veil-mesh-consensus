@@ -1045,10 +1045,12 @@ async fn run_client_async(
             }
         };
 
+        let round_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
         let gate_result: Result<()> = match mode {
             ClientMode::NaiveTls => Ok(()),
             ClientMode::BftTlslatchGated => {
-                async {
+                match tokio::time::timeout_at(round_deadline, async {
                     let local_ekm = derive_ekm(&conn, &public.cluster_id)?;
                     let peer_cert_hash = peer_leaf_sha256(&conn)?;
                     let mut nonce = [0u8; 32];
@@ -1062,8 +1064,7 @@ async fn run_client_async(
                     send.write_all(&req).await?;
                     send.finish()?;
 
-                    let raw = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(32768))
-                        .await??;
+                    let raw = recv.read_to_end(32768).await?;
                     if let Ok(err_str) = std::str::from_utf8(&raw) {
                         if err_str.starts_with("ERROR:") {
                             bail!("{err_str}");
@@ -1086,8 +1087,12 @@ async fn run_client_async(
                         &peer_cert_hash,
                     )?;
                     Ok(())
-                }
+                })
                 .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow!("gate_round_timeout")),
+                }
             }
         };
 
@@ -1095,47 +1100,63 @@ async fn run_client_async(
             Ok(()) => {
                 // Gate passed (or naive mode): release outbound synthetic payload.
                 // Count released bytes immediately at the send boundary, independent
-                // of whether the recipient returns ACK_PAYLOAD, and preserve prior
-                // rounds' evidence even if this round's stream I/O fails.
-                match conn.open_bi().await {
-                    Ok((mut send, mut recv)) => {
+                // of whether the recipient returns ACK_PAYLOAD, and bound all stream
+                // I/O with `round_deadline` so a stalling peer cannot discard prior rounds.
+                match tokio::time::timeout_at(round_deadline, conn.open_bi()).await {
+                    Ok(Ok((mut send, mut recv))) => {
                         let mut msg = Vec::with_capacity(8 + SYNTHETIC_PAYLOAD.len());
                         msg.extend_from_slice(b"PAYLOAD:");
                         msg.extend_from_slice(SYNTHETIC_PAYLOAD);
-                        if let Err(err) = send.write_all(&msg).await {
-                            unacknowledged_releases += 1;
-                            if sample_reason.is_none() {
-                                sample_reason = Some(format!("payload_write_failed: {err}"));
-                            }
-                        } else {
-                            payload_bytes_released += SYNTHETIC_PAYLOAD.len() as u64;
-                            if let Err(err) = send.finish() {
+                        match tokio::time::timeout_at(round_deadline, send.write_all(&msg)).await {
+                            Err(_) => {
                                 unacknowledged_releases += 1;
                                 if sample_reason.is_none() {
-                                    sample_reason = Some(format!("payload_finish_failed: {err}"));
+                                    sample_reason = Some("payload_write_timeout".to_string());
                                 }
-                            } else {
-                                let ack_ok = tokio::time::timeout(
-                                    Duration::from_secs(2),
-                                    recv.read_to_end(128),
-                                )
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .is_some_and(|ack| ack == b"ACK_PAYLOAD");
-                                if ack_ok {
-                                    accepted += 1;
-                                    rtts_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-                                } else {
+                            }
+                            Ok(Err(err)) => {
+                                unacknowledged_releases += 1;
+                                if sample_reason.is_none() {
+                                    sample_reason = Some(format!("payload_write_failed: {err}"));
+                                }
+                            }
+                            Ok(Ok(())) => {
+                                payload_bytes_released += SYNTHETIC_PAYLOAD.len() as u64;
+                                if let Err(err) = send.finish() {
                                     unacknowledged_releases += 1;
+                                    if sample_reason.is_none() {
+                                        sample_reason =
+                                            Some(format!("payload_finish_failed: {err}"));
+                                    }
+                                } else {
+                                    let ack_ok = tokio::time::timeout_at(
+                                        round_deadline,
+                                        recv.read_to_end(128),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .is_some_and(|ack| ack == b"ACK_PAYLOAD");
+                                    if ack_ok {
+                                        accepted += 1;
+                                        rtts_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                                    } else {
+                                        unacknowledged_releases += 1;
+                                    }
                                 }
                             }
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         rejected += 1;
                         if sample_reason.is_none() {
                             sample_reason = Some(format!("payload_open_bi_failed: {err}"));
+                        }
+                    }
+                    Err(_) => {
+                        rejected += 1;
+                        if sample_reason.is_none() {
+                            sample_reason = Some("payload_open_bi_timeout".to_string());
                         }
                     }
                 }
@@ -1789,6 +1810,104 @@ mod tests {
             assert!(
                 res.sample_rejection_reason.is_some(),
                 "expected failure reason for round 2 connection error"
+            );
+        });
+    }
+
+    #[test]
+    fn bounds_zero_bidi_credit_peer_with_round_timeout() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("veil-m2-zero-bidi-{}-{stamp}", std::process::id()));
+        let _guard = TempGuard(dir.clone());
+
+        let public = init_bundle(
+            &dir,
+            "veil-m2-zero-bidi",
+            "service-b.m2.veil.invalid",
+            "pod-b",
+            Some("pod-b-uid"),
+        )
+        .expect("init_bundle");
+        let (_, secrets) = load_bundles(&dir).expect("load");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let mut srv_cfg = build_server_config(
+                &public.ca_cert_der,
+                &public.server_cert_der,
+                &secrets.server_tls_key_der,
+            )
+            .unwrap();
+            let mut transport = quinn::TransportConfig::default();
+            transport.max_concurrent_bidi_streams(0u32.into());
+            srv_cfg.transport_config(Arc::new(transport));
+
+            let endpoint =
+                quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+
+            // Accept 2 connections and keep them alive with zero bidi stream credit.
+            let srv_task = tokio::spawn(async move {
+                let mut held = Vec::new();
+                for _ in 0..2 {
+                    if let Some(inc) = endpoint.accept().await {
+                        if let Ok(conn) = inc.await {
+                            held.push(conn);
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                drop(held);
+                endpoint.close(0u32.into(), b"zero-bidi-done");
+            });
+
+            let (p2, s2) = load_bundles(&dir).unwrap();
+            let (gated_res, naive_res) = tokio::join!(
+                run_client_async(
+                    public,
+                    secrets,
+                    addr,
+                    ClientMode::BftTlslatchGated,
+                    "zero-bidi-gated",
+                    1,
+                    "pod-b",
+                ),
+                run_client_async(
+                    p2,
+                    s2,
+                    addr,
+                    ClientMode::NaiveTls,
+                    "zero-bidi-naive",
+                    1,
+                    "pod-b",
+                )
+            );
+            let gated = gated_res.expect("gated client must time out cleanly instead of hanging");
+            let naive = naive_res.expect("naive client must time out cleanly instead of hanging");
+            srv_task.abort();
+
+            assert_eq!(gated.rejected, 1);
+            assert_eq!(gated.payload_bytes_released, 0);
+            assert_eq!(
+                gated.sample_rejection_reason.as_deref(),
+                Some("gate_round_timeout")
+            );
+
+            assert_eq!(naive.rejected, 1);
+            assert_eq!(naive.payload_bytes_released, 0);
+            assert_eq!(
+                naive.sample_rejection_reason.as_deref(),
+                Some("payload_open_bi_timeout")
             );
         });
     }
