@@ -284,6 +284,7 @@ pub fn run_nix_rebuild_worker(base: &Path, host_mnt_ns: u64) -> Result<()> {
         let cargo = format!("/nix/store/{CARGO_REL}");
         let rustc = format!("/nix/store/{RUSTC_REL}");
 
+        let vendor_cfg = format!("source.vendored-sources.directory=\"{VENDOR_DIR}\"");
         let commands = [
             (
                 "build",
@@ -291,7 +292,7 @@ pub fn run_nix_rebuild_worker(base: &Path, host_mnt_ns: u64) -> Result<()> {
                     "--config",
                     "source.crates-io.replace-with=\"vendored-sources\"",
                     "--config",
-                    &format!("source.vendored-sources.directory=\"{VENDOR_DIR}\""),
+                    vendor_cfg.as_str(),
                     "build",
                     "--offline",
                     "--locked",
@@ -309,7 +310,7 @@ pub fn run_nix_rebuild_worker(base: &Path, host_mnt_ns: u64) -> Result<()> {
                     "--config",
                     "source.crates-io.replace-with=\"vendored-sources\"",
                     "--config",
-                    &format!("source.vendored-sources.directory=\"{VENDOR_DIR}\""),
+                    vendor_cfg.as_str(),
                     "test",
                     "--offline",
                     "--locked",
