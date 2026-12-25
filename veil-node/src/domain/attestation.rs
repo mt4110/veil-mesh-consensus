@@ -116,11 +116,13 @@ impl QuorumRegistryRecord {
 }
 
 /// Verify that a registry record carries at least `quorum` distinct valid Ed25519
-/// signatures from the fixed validator set.
+/// signatures from the fixed validator set and matches the caller's expected
+/// cluster and workload identity.
 pub fn verify_quorum_record(
     record: &QuorumRegistryRecord,
     validators: &BTreeMap<String, [u8; 32]>,
     expected_cluster_id: &str,
+    expected_workload_id: &str,
     quorum: usize,
 ) -> Result<(), &'static str> {
     if quorum == 0 || quorum > validators.len() {
@@ -129,8 +131,11 @@ pub fn verify_quorum_record(
     if record.cluster_id != expected_cluster_id {
         return Err("Registry cluster_id mismatch");
     }
-    if record.workload_id.is_empty() {
+    if expected_workload_id.is_empty() || record.workload_id.is_empty() {
         return Err("Empty workload_id");
+    }
+    if record.workload_id != expected_workload_id {
+        return Err("Registry workload_id mismatch: cross-workload substitution rejected");
     }
     let payload = record.signing_payload();
     let mut seen = BTreeSet::new();
@@ -310,7 +315,11 @@ mod tests {
                 signature: kp.sign(&payload).as_ref().to_vec(),
             });
         }
-        assert!(verify_quorum_record(&honest, &pubkeys, "veil-m2", 3).is_ok());
+        assert!(verify_quorum_record(&honest, &pubkeys, "veil-m2", "pod-b", 3).is_ok());
+
+        // Cross-workload substitution: valid 3/4 quorum record for "pod-b" must be
+        // rejected when the client intends to talk to "pod-other".
+        assert!(verify_quorum_record(&honest, &pubkeys, "veil-m2", "pod-other", 3).is_err());
 
         // Byzantine split-view: compromised control plane + 1 Byzantine validator (v4)
         // tries to substitute a rogue TLS cert for the same (epoch, revision, workload_id).
@@ -325,12 +334,12 @@ mod tests {
             signature: vals[3].1.sign(&split_payload).as_ref().to_vec(),
         });
         assert!(detect_split_view(&honest, &split));
-        assert!(verify_quorum_record(&split, &pubkeys, "veil-m2", 3).is_err());
+        assert!(verify_quorum_record(&split, &pubkeys, "veil-m2", "pod-b", 3).is_err());
 
         // Duplicate signature replay from the same Byzantine validator must also fail.
         split.signatures.push(split.signatures[0].clone());
         split.signatures.push(split.signatures[0].clone());
-        assert!(verify_quorum_record(&split, &pubkeys, "veil-m2", 3).is_err());
+        assert!(verify_quorum_record(&split, &pubkeys, "veil-m2", "pod-b", 3).is_err());
     }
 
     #[test]

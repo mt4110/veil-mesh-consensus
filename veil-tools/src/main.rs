@@ -165,6 +165,8 @@ enum M2ParadoxOp {
         variant: String,
         #[arg(long, default_value_t = 0)]
         max_connections: u32,
+        #[arg(long)]
+        pod_uid: Option<String>,
     },
     EsrProxy {
         #[arg(long)]
@@ -189,6 +191,8 @@ enum M2ParadoxOp {
         scenario: String,
         #[arg(long, default_value_t = 5)]
         rounds: u32,
+        #[arg(long)]
+        expected_workload_id: Option<String>,
     },
 }
 
@@ -366,6 +370,7 @@ fn main() -> Result<()> {
                 bind,
                 variant,
                 max_connections,
+                pod_uid,
             } => {
                 let v = match variant.as_str() {
                     "honest" => m2_paradox::ServerVariant::Honest,
@@ -373,7 +378,7 @@ fn main() -> Result<()> {
                     "colocated" => m2_paradox::ServerVariant::ColocatedImpersonator,
                     _ => anyhow::bail!("variant must be honest | split-view | colocated"),
                 };
-                m2_paradox::run_server(&bundle_dir, bind, v, max_connections)?;
+                m2_paradox::run_server(&bundle_dir, bind, v, max_connections, pod_uid.as_deref())?;
             }
             M2ParadoxOp::EsrProxy {
                 bundle_dir,
@@ -396,13 +401,21 @@ fn main() -> Result<()> {
                 mode,
                 scenario,
                 rounds,
+                expected_workload_id,
             } => {
                 let m = match mode.as_str() {
                     "naive-tls" => m2_paradox::ClientMode::NaiveTls,
                     "bft-tlslatch" => m2_paradox::ClientMode::BftTlslatchGated,
                     _ => anyhow::bail!("mode must be naive-tls | bft-tlslatch"),
                 };
-                let res = m2_paradox::run_client(&bundle_dir, target, m, &scenario, rounds)?;
+                let res = m2_paradox::run_client(
+                    &bundle_dir,
+                    target,
+                    m,
+                    &scenario,
+                    rounds,
+                    expected_workload_id.as_deref(),
+                )?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
             }
         },

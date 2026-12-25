@@ -180,8 +180,9 @@ pub struct M2AuditResult {
     pub target: String,
     pub rounds: u32,
     pub accepted: u32,
+    pub unacknowledged_releases: u32,
     pub rejected: u32,
-    pub payload_bytes_sent: u64,
+    pub payload_bytes_released: u64,
     pub rtt_ms_p50: f64,
     pub rtt_ms_p95: f64,
     pub rtt_ms_p99: f64,
@@ -276,6 +277,7 @@ pub fn verify_quorum_record(
     record: &QuorumRegistryRecord,
     validators: &BTreeMap<String, Vec<u8>>,
     expected_cluster_id: &str,
+    expected_workload_id: &str,
     quorum: usize,
 ) -> Result<()> {
     if quorum == 0 || quorum > validators.len() {
@@ -283,6 +285,16 @@ pub fn verify_quorum_record(
     }
     if record.cluster_id != expected_cluster_id {
         bail!("registry cluster_id mismatch");
+    }
+    if expected_workload_id.is_empty() || record.workload_id.is_empty() {
+        bail!("empty workload_id");
+    }
+    if record.workload_id != expected_workload_id {
+        bail!(
+            "MAZU_WORKLOAD_MISMATCH: expected workload '{}', got '{}'",
+            expected_workload_id,
+            record.workload_id
+        );
     }
     let payload = record.signing_payload();
     let mut seen = BTreeSet::new();
@@ -619,6 +631,7 @@ pub fn run_server(
     bind: SocketAddr,
     variant: ServerVariant,
     max_connections: u32,
+    pod_uid: Option<&str>,
 ) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (public, secrets) = load_bundles(bundle_dir)?;
@@ -632,6 +645,7 @@ pub fn run_server(
         bind,
         variant,
         max_connections,
+        pod_uid.map(ToOwned::to_owned),
     ))?;
     println!("{}", serde_json::to_string_pretty(&stats)?);
     Ok(())
@@ -643,21 +657,30 @@ async fn run_server_async(
     bind: SocketAddr,
     variant: ServerVariant,
     max_connections: u32,
+    pod_uid: Option<String>,
 ) -> Result<serde_json::Value> {
-    let (cert_der, key_der, ed_pkcs8, record, attestation) = match variant {
-        ServerVariant::Honest => (
-            public.server_cert_der.clone(),
-            secrets.server_tls_key_der.clone(),
-            secrets.server_ed25519_pkcs8.clone(),
-            public.honest_record.clone(),
-            public.honest_attestation.clone(),
-        ),
+    let (cert_der, key_der, ed_pkcs8, record, attestation, enforce_runtime_check) = match variant {
+        ServerVariant::Honest => {
+            // Measure the actual serving process at runtime instead of replaying
+            // init-time isolation attributes from public.json.
+            let mut live_att = public.honest_attestation.clone();
+            live_att.dynamic_layer = measure_local_dynamic_layer(pod_uid.as_deref());
+            (
+                public.server_cert_der.clone(),
+                secrets.server_tls_key_der.clone(),
+                secrets.server_ed25519_pkcs8.clone(),
+                public.honest_record.clone(),
+                live_att,
+                true,
+            )
+        }
         ServerVariant::SplitView => (
             public.esr_cert_der.clone(),
             secrets.esr_tls_key_der.clone(),
             secrets.esr_ed25519_pkcs8.clone(),
             public.split_view_record.clone(),
             public.split_view_attestation.clone(),
+            false,
         ),
         ServerVariant::ColocatedImpersonator => (
             public.server_cert_der.clone(),
@@ -665,6 +688,7 @@ async fn run_server_async(
             secrets.server_ed25519_pkcs8.clone(),
             public.honest_record.clone(),
             public.colocated_rogue_attestation.clone(),
+            false,
         ),
     };
     let srv_cfg = build_server_config(&public.ca_cert_der, &cert_der, &key_der)?;
@@ -674,6 +698,7 @@ async fn run_server_async(
 
     let received_bytes = Arc::new(AtomicU64::new(0));
     let payload_streams = Arc::new(AtomicU64::new(0));
+    let proofs_refused_runtime_mismatch = Arc::new(AtomicU64::new(0));
     let ed_pkcs8 = Arc::new(ed_pkcs8);
     let cluster_id = public.cluster_id.clone();
 
@@ -694,6 +719,8 @@ async fn run_server_async(
         let cid = cluster_id.clone();
         let rx_bytes = received_bytes.clone();
         let rx_streams = payload_streams.clone();
+        let refused_ctr = proofs_refused_runtime_mismatch.clone();
+        let runtime_pod_uid = pod_uid.clone();
         handles.push(tokio::spawn(async move {
             let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(3), incoming).await else {
                 return;
@@ -718,13 +745,33 @@ async fn run_server_async(
                 };
                 if let Some(nonce_bytes) = req.strip_prefix(b"LATCH_CHALLENGE:") {
                     if nonce_bytes.len() == 32 {
+                        let presented_att = if enforce_runtime_check {
+                            let mut live = att.clone();
+                            live.dynamic_layer =
+                                measure_local_dynamic_layer(runtime_pod_uid.as_deref());
+                            if live.canonical_digest() != rec.attestation_digest {
+                                // Fail closed: refuse to sign a TLSLatch proof when the
+                                // live serving process does not match the endorsed attestation.
+                                refused_ctr.fetch_add(1, Ordering::Relaxed);
+                                let _ = send
+                                    .write_all(
+                                        b"ERROR:RUNTIME_ATTESTATION_MISMATCH:refused_to_sign_proof",
+                                    )
+                                    .await;
+                                let _ = send.finish();
+                                continue;
+                            }
+                            live
+                        } else {
+                            att.clone()
+                        };
                         let mut nonce = [0u8; 32];
                         nonce.copy_from_slice(nonce_bytes);
                         let mut proof = TlsLatchProof {
                             cluster_id: cid.clone(),
                             workload_id: rec.workload_id.clone(),
                             exporter_keying_material: ekm,
-                            attestation_digest: att.canonical_digest(),
+                            attestation_digest: presented_att.canonical_digest(),
                             challenge_nonce: nonce,
                             endpoint_signature: vec![],
                         };
@@ -732,7 +779,7 @@ async fn run_server_async(
                             ed_kp.sign(&proof.signing_payload()).as_ref().to_vec();
                         let resp = LatchResponse {
                             record: rec.clone(),
-                            attestation: att.clone(),
+                            attestation: presented_att,
                             proof,
                         };
                         if let Ok(encoded) = serde_json::to_vec(&resp) {
@@ -760,6 +807,7 @@ async fn run_server_async(
         "handled_connections": handled,
         "payload_streams_received": payload_streams.load(Ordering::Relaxed),
         "received_bytes": received_bytes.load(Ordering::Relaxed),
+        "proofs_refused_runtime_mismatch": proofs_refused_runtime_mismatch.load(Ordering::Relaxed),
     }))
 }
 
@@ -916,14 +964,18 @@ pub fn run_client(
     mode: ClientMode,
     scenario: &str,
     rounds: u32,
+    expected_workload_id: Option<&str>,
 ) -> Result<M2AuditResult> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (public, secrets) = load_bundles(bundle_dir)?;
+    let expected = expected_workload_id
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| public.honest_record.workload_id.clone());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(run_client_async(
-        public, secrets, target, mode, scenario, rounds,
+        public, secrets, target, mode, scenario, rounds, &expected,
     ))
 }
 
@@ -934,11 +986,13 @@ async fn run_client_async(
     mode: ClientMode,
     scenario: &str,
     rounds: u32,
+    expected_workload_id: &str,
 ) -> Result<M2AuditResult> {
     let rng = SystemRandom::new();
     let mut accepted = 0u32;
+    let mut unacknowledged_releases = 0u32;
     let mut rejected = 0u32;
-    let mut payload_bytes_sent = 0u64;
+    let mut payload_bytes_released = 0u64;
     let mut rtts_ms = Vec::new();
     let mut sample_reason = None;
 
@@ -981,11 +1035,17 @@ async fn run_client_async(
 
                     let raw = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(32768))
                         .await??;
+                    if let Ok(err_str) = std::str::from_utf8(&raw) {
+                        if err_str.starts_with("ERROR:") {
+                            bail!("{err_str}");
+                        }
+                    }
                     let resp: LatchResponse = serde_json::from_slice(&raw)?;
                     verify_quorum_record(
                         &resp.record,
                         &public.validators,
                         &public.cluster_id,
+                        expected_workload_id,
                         public.quorum,
                     )?;
                     verify_tlslatch_proof(
@@ -1004,21 +1064,27 @@ async fn run_client_async(
 
         match gate_result {
             Ok(()) => {
-                // Gate passed (or naive mode): release outbound synthetic payload
+                // Gate passed (or naive mode): release outbound synthetic payload.
+                // Count released bytes immediately at the send boundary, independent
+                // of whether the recipient returns ACK_PAYLOAD.
                 let (mut send, mut recv) = conn.open_bi().await?;
                 let mut msg = Vec::with_capacity(8 + SYNTHETIC_PAYLOAD.len());
                 msg.extend_from_slice(b"PAYLOAD:");
                 msg.extend_from_slice(SYNTHETIC_PAYLOAD);
                 send.write_all(&msg).await?;
                 send.finish()?;
-                let ack =
-                    tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(128)).await??;
-                if ack == b"ACK_PAYLOAD" {
+                payload_bytes_released += SYNTHETIC_PAYLOAD.len() as u64;
+
+                let ack_ok = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(128))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|ack| ack == b"ACK_PAYLOAD");
+                if ack_ok {
                     accepted += 1;
-                    payload_bytes_sent += SYNTHETIC_PAYLOAD.len() as u64;
                     rtts_ms.push(started.elapsed().as_secs_f64() * 1000.0);
                 } else {
-                    rejected += 1;
+                    unacknowledged_releases += 1;
                 }
             }
             Err(err) => {
@@ -1039,8 +1105,9 @@ async fn run_client_async(
         target: target.to_string(),
         rounds,
         accepted,
+        unacknowledged_releases,
         rejected,
-        payload_bytes_sent,
+        payload_bytes_released,
         rtt_ms_p50: (percentile(&rtts_ms, 0.50) * 100.0).round() / 100.0,
         rtt_ms_p95: (percentile(&rtts_ms, 0.95) * 100.0).round() / 100.0,
         rtt_ms_p99: (percentile(&rtts_ms, 0.99) * 100.0).round() / 100.0,
@@ -1108,6 +1175,7 @@ mod tests {
                     honest_addr,
                     ServerVariant::Honest,
                     9,
+                    Some("uid-pod-b-honest".into()),
                 )
                 .await
                 .unwrap()
@@ -1123,13 +1191,15 @@ mod tests {
                 ClientMode::BftTlslatchGated,
                 "direct-honest",
                 3,
+                "pod-b",
             )
             .await
             .unwrap();
             assert_eq!(direct.accepted, 3);
+            assert_eq!(direct.unacknowledged_releases, 0);
             assert_eq!(direct.rejected, 0);
             assert_eq!(
-                direct.payload_bytes_sent,
+                direct.payload_bytes_released,
                 3 * SYNTHETIC_PAYLOAD.len() as u64
             );
 
@@ -1157,12 +1227,13 @@ mod tests {
                 ClientMode::NaiveTls,
                 "esr-naive-control",
                 3,
+                "pod-b",
             )
             .await
             .unwrap();
             assert_eq!(naive_esr.accepted, 3);
             assert_eq!(
-                naive_esr.payload_bytes_sent,
+                naive_esr.payload_bytes_released,
                 3 * SYNTHETIC_PAYLOAD.len() as u64
             );
 
@@ -1175,12 +1246,14 @@ mod tests {
                 ClientMode::BftTlslatchGated,
                 "esr-tlslatch-gated",
                 3,
+                "pod-b",
             )
             .await
             .unwrap();
             assert_eq!(gated_esr.accepted, 0);
+            assert_eq!(gated_esr.unacknowledged_releases, 0);
             assert_eq!(gated_esr.rejected, 3);
-            assert_eq!(gated_esr.payload_bytes_sent, 0);
+            assert_eq!(gated_esr.payload_bytes_released, 0);
             assert!(gated_esr
                 .sample_rejection_reason
                 .as_deref()
@@ -1201,7 +1274,7 @@ mod tests {
             drop(split_probe);
             let (ps, ss) = load_bundles(&srv_dir).unwrap();
             let split_task = tokio::spawn(async move {
-                run_server_async(ps, ss, split_addr, ServerVariant::SplitView, 3)
+                run_server_async(ps, ss, split_addr, ServerVariant::SplitView, 3, None)
                     .await
                     .unwrap()
             });
@@ -1214,12 +1287,13 @@ mod tests {
                 ClientMode::BftTlslatchGated,
                 "mazu-split-view",
                 3,
+                "pod-b",
             )
             .await
             .unwrap();
             assert_eq!(split_res.accepted, 0);
             assert_eq!(split_res.rejected, 3);
-            assert_eq!(split_res.payload_bytes_sent, 0);
+            assert_eq!(split_res.payload_bytes_released, 0);
             assert!(split_res
                 .sample_rejection_reason
                 .as_deref()
@@ -1234,9 +1308,16 @@ mod tests {
             drop(colo_probe);
             let (pco, sco) = load_bundles(&srv_dir).unwrap();
             let colo_task = tokio::spawn(async move {
-                run_server_async(pco, sco, colo_addr, ServerVariant::ColocatedImpersonator, 3)
-                    .await
-                    .unwrap()
+                run_server_async(
+                    pco,
+                    sco,
+                    colo_addr,
+                    ServerVariant::ColocatedImpersonator,
+                    3,
+                    None,
+                )
+                .await
+                .unwrap()
             });
             tokio::time::sleep(Duration::from_millis(80)).await;
             let (pcc, scc) = load_bundles(&srv_dir).unwrap();
@@ -1247,12 +1328,13 @@ mod tests {
                 ClientMode::BftTlslatchGated,
                 "dstack-colocated-impersonator",
                 3,
+                "pod-b",
             )
             .await
             .unwrap();
             assert_eq!(colo_res.accepted, 0);
             assert_eq!(colo_res.rejected, 3);
-            assert_eq!(colo_res.payload_bytes_sent, 0);
+            assert_eq!(colo_res.payload_bytes_released, 0);
             assert!(colo_res
                 .sample_rejection_reason
                 .as_deref()
@@ -1260,6 +1342,245 @@ mod tests {
                 .contains("DSTACK_DYNAMIC_ATTESTATION_MISMATCH"));
             let colo_stats = colo_task.await.unwrap();
             assert_eq!(colo_stats["received_bytes"].as_u64(), Some(0));
+        });
+    }
+
+    #[test]
+    fn honest_server_refuses_proofs_when_runtime_measurement_diverges_from_endorsed_bundle() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "veil-m2-runtime-mismatch-{}-{stamp}",
+            std::process::id()
+        ));
+        let _guard = TempGuard(dir.clone());
+
+        let public = init_bundle(
+            &dir,
+            "veil-m2-runtime",
+            "service-b.m2.veil.invalid",
+            "pod-b",
+            Some("uid-endorsed-pod-a"),
+        )
+        .expect("init_bundle");
+        let (_, secrets) = load_bundles(&dir).expect("load");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+
+            // Serve with the bundle moved to a DIFFERENT Pod UID than endorsed at init time.
+            let srv_task = tokio::spawn(async move {
+                run_server_async(
+                    public,
+                    secrets,
+                    addr,
+                    ServerVariant::Honest,
+                    3,
+                    Some("uid-moved-to-different-pod".into()),
+                )
+                .await
+                .unwrap()
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            let (p, s) = load_bundles(&dir).unwrap();
+            let res = run_client_async(
+                p,
+                s,
+                addr,
+                ClientMode::BftTlslatchGated,
+                "moved-bundle-runtime-check",
+                3,
+                "pod-b",
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.accepted, 0);
+            assert_eq!(res.rejected, 3);
+            assert_eq!(res.payload_bytes_released, 0);
+            assert!(res
+                .sample_rejection_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("RUNTIME_ATTESTATION_MISMATCH"));
+
+            let stats = srv_task.await.unwrap();
+            assert_eq!(stats["proofs_refused_runtime_mismatch"].as_u64(), Some(3));
+            assert_eq!(stats["received_bytes"].as_u64(), Some(0));
+        });
+    }
+
+    #[test]
+    fn client_rejects_valid_quorum_record_for_different_workload_id() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "veil-m2-cross-workload-{}-{stamp}",
+            std::process::id()
+        ));
+        let _guard = TempGuard(dir.clone());
+
+        // Legitimate 3/4 BFT-endorsed server for workload "pod-b"
+        let public = init_bundle(
+            &dir,
+            "veil-m2-xwl",
+            "service-b.m2.veil.invalid",
+            "pod-b",
+            Some("uid-pod-b"),
+        )
+        .expect("init_bundle");
+        let (_, secrets) = load_bundles(&dir).expect("load");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+
+            let srv_task = tokio::spawn(async move {
+                run_server_async(
+                    public,
+                    secrets,
+                    addr,
+                    ServerVariant::Honest,
+                    3,
+                    Some("uid-pod-b".into()),
+                )
+                .await
+                .unwrap()
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            // Client intends to reach "pod-payments" in the same cluster, NOT "pod-b"!
+            let (p, s) = load_bundles(&dir).unwrap();
+            let res = run_client_async(
+                p,
+                s,
+                addr,
+                ClientMode::BftTlslatchGated,
+                "cross-workload-substitution",
+                3,
+                "pod-payments",
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.accepted, 0);
+            assert_eq!(res.rejected, 3);
+            assert_eq!(res.payload_bytes_released, 0);
+            assert!(res
+                .sample_rejection_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("MAZU_WORKLOAD_MISMATCH"));
+
+            let stats = srv_task.await.unwrap();
+            assert_eq!(stats["received_bytes"].as_u64(), Some(0));
+        });
+    }
+
+    #[test]
+    fn released_payload_bytes_counted_independently_of_peer_ack() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("veil-m2-no-ack-{}-{stamp}", std::process::id()));
+        let _guard = TempGuard(dir.clone());
+
+        let public = init_bundle(
+            &dir,
+            "veil-m2-noack",
+            "service-b.m2.veil.invalid",
+            "pod-b",
+            Some("uid-pod-b"),
+        )
+        .expect("init_bundle");
+        let (_, secrets) = load_bundles(&dir).expect("load");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Silent malicious peer that reads PAYLOAD: and returns a non-ACK response.
+            let srv_cfg = build_server_config(
+                &public.ca_cert_der,
+                &public.server_cert_der,
+                &secrets.server_tls_key_der,
+            )
+            .unwrap();
+            let endpoint =
+                quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+            let stolen = Arc::new(AtomicU64::new(0));
+            let stolen_c = stolen.clone();
+            let srv_task = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let Some(inc) = endpoint.accept().await else {
+                        break;
+                    };
+                    if let Ok(conn) = inc.await {
+                        if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            if let Ok(req) = recv.read_to_end(8192).await {
+                                if let Some(payload) = req.strip_prefix(b"PAYLOAD:") {
+                                    stolen_c.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                    let _ = send.write_all(b"SILENT_DROP").await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        }
+                    }
+                }
+                endpoint.close(0u32.into(), b"done");
+            });
+
+            let res = run_client_async(
+                public,
+                secrets,
+                addr,
+                ClientMode::NaiveTls,
+                "silent-peer-no-ack",
+                3,
+                "pod-b",
+            )
+            .await
+            .unwrap();
+            let _ = srv_task.await;
+
+            assert_eq!(
+                stolen.load(Ordering::Relaxed),
+                3 * SYNTHETIC_PAYLOAD.len() as u64
+            );
+            assert_eq!(
+                res.payload_bytes_released,
+                3 * SYNTHETIC_PAYLOAD.len() as u64
+            );
+            assert_eq!(res.unacknowledged_releases, 3);
+            assert_eq!(res.accepted, 0);
+            assert_eq!(res.rejected, 0);
         });
     }
 }
