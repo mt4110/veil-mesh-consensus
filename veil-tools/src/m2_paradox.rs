@@ -1010,11 +1010,40 @@ async fn run_client_async(
         let mut endpoint = quinn::Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(cli_cfg);
         let started = Instant::now();
-        let conn = tokio::time::timeout(
-            Duration::from_secs(3),
-            endpoint.connect(target, &public.server_name)?,
-        )
-        .await??;
+        let connecting = match endpoint.connect(target, &public.server_name) {
+            Ok(c) => c,
+            Err(err) => {
+                rejected += 1;
+                if sample_reason.is_none() {
+                    sample_reason = Some(format!("connect_init_failed: {err}"));
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
+                continue;
+            }
+        };
+        let conn = match tokio::time::timeout(Duration::from_secs(3), connecting).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                rejected += 1;
+                if sample_reason.is_none() {
+                    sample_reason = Some(format!("connect_handshake_failed: {err}"));
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
+                continue;
+            }
+            Err(_) => {
+                rejected += 1;
+                if sample_reason.is_none() {
+                    sample_reason = Some("connect_timeout".to_string());
+                }
+                endpoint.close(0u32.into(), b"m2-connect-timeout");
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
+                continue;
+            }
+        };
 
         let gate_result: Result<()> = match mode {
             ClientMode::NaiveTls => Ok(()),
@@ -1066,25 +1095,49 @@ async fn run_client_async(
             Ok(()) => {
                 // Gate passed (or naive mode): release outbound synthetic payload.
                 // Count released bytes immediately at the send boundary, independent
-                // of whether the recipient returns ACK_PAYLOAD.
-                let (mut send, mut recv) = conn.open_bi().await?;
-                let mut msg = Vec::with_capacity(8 + SYNTHETIC_PAYLOAD.len());
-                msg.extend_from_slice(b"PAYLOAD:");
-                msg.extend_from_slice(SYNTHETIC_PAYLOAD);
-                send.write_all(&msg).await?;
-                send.finish()?;
-                payload_bytes_released += SYNTHETIC_PAYLOAD.len() as u64;
-
-                let ack_ok = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(128))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .is_some_and(|ack| ack == b"ACK_PAYLOAD");
-                if ack_ok {
-                    accepted += 1;
-                    rtts_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-                } else {
-                    unacknowledged_releases += 1;
+                // of whether the recipient returns ACK_PAYLOAD, and preserve prior
+                // rounds' evidence even if this round's stream I/O fails.
+                match conn.open_bi().await {
+                    Ok((mut send, mut recv)) => {
+                        let mut msg = Vec::with_capacity(8 + SYNTHETIC_PAYLOAD.len());
+                        msg.extend_from_slice(b"PAYLOAD:");
+                        msg.extend_from_slice(SYNTHETIC_PAYLOAD);
+                        if let Err(err) = send.write_all(&msg).await {
+                            unacknowledged_releases += 1;
+                            if sample_reason.is_none() {
+                                sample_reason = Some(format!("payload_write_failed: {err}"));
+                            }
+                        } else {
+                            payload_bytes_released += SYNTHETIC_PAYLOAD.len() as u64;
+                            if let Err(err) = send.finish() {
+                                unacknowledged_releases += 1;
+                                if sample_reason.is_none() {
+                                    sample_reason = Some(format!("payload_finish_failed: {err}"));
+                                }
+                            } else {
+                                let ack_ok = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    recv.read_to_end(128),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .is_some_and(|ack| ack == b"ACK_PAYLOAD");
+                                if ack_ok {
+                                    accepted += 1;
+                                    rtts_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                                } else {
+                                    unacknowledged_releases += 1;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        rejected += 1;
+                        if sample_reason.is_none() {
+                            sample_reason = Some(format!("payload_open_bi_failed: {err}"));
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -1650,6 +1703,92 @@ mod tests {
             assert_eq!(
                 stats["received_bytes"].as_u64(),
                 Some(2 * SYNTHETIC_PAYLOAD.len() as u64)
+            );
+        });
+    }
+
+    #[test]
+    fn preserves_prior_audit_results_when_subsequent_round_fails_to_connect() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "veil-m2-partial-connect-{}-{stamp}",
+            std::process::id()
+        ));
+        let _guard = TempGuard(dir.clone());
+
+        let public = init_bundle(
+            &dir,
+            "veil-m2-partial-connect",
+            "service-b.m2.veil.invalid",
+            "pod-b",
+            Some("pod-b-uid"),
+        )
+        .expect("init_bundle");
+        let (_, secrets) = load_bundles(&dir).expect("load");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let srv_cfg = build_server_config(
+                &public.ca_cert_der,
+                &public.server_cert_der,
+                &secrets.server_tls_key_der,
+            )
+            .unwrap();
+            let endpoint =
+                quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+
+            // Accept exactly 1 round, wait for ACK delivery, then shut down server so round 2 fails to connect.
+            let srv_task = tokio::spawn(async move {
+                if let Some(inc) = endpoint.accept().await {
+                    if let Ok(conn) = inc.await {
+                        if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            if let Ok(req) = recv.read_to_end(8192).await {
+                                if req.starts_with(b"PAYLOAD:") {
+                                    let _ = send.write_all(b"ACK_PAYLOAD").await;
+                                    let _ = send.finish();
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        conn.closed(),
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                }
+                endpoint.close(0u32.into(), b"shutdown-after-round-1");
+            });
+
+            let res = run_client_async(
+                public,
+                secrets,
+                addr,
+                ClientMode::NaiveTls,
+                "partial-connect-failure",
+                2,
+                "pod-b",
+            )
+            .await
+            .expect("audit must preserve prior round results instead of returning Err");
+            let _ = srv_task.await;
+
+            assert_eq!(res.rounds, 2);
+            assert_eq!(res.accepted, 1);
+            assert_eq!(res.rejected, 1);
+            assert_eq!(res.payload_bytes_released, SYNTHETIC_PAYLOAD.len() as u64);
+            assert!(
+                res.sample_rejection_reason.is_some(),
+                "expected failure reason for round 2 connection error"
             );
         });
     }
