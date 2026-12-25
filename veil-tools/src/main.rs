@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::{collections::BTreeMap, fs, path::PathBuf};
-use veil_tools::{contracts, daemon_flow, nix_rebuild, pki, wal_check};
+use std::{collections::BTreeMap, fs, net::SocketAddr, path::PathBuf};
+use veil_tools::{contracts, daemon_flow, nix_rebuild, pki, quic_audit, wal_check};
 
 #[derive(Parser)]
 #[command(
@@ -70,6 +70,17 @@ enum Commands {
         repo_root: PathBuf,
         #[arg(long)]
         evidence_dir: PathBuf,
+    },
+    /// Active BSISA mTLS QUIC audit probe (0-RTT rejection, rogue CA, unauth, valid RTT)
+    QuicAudit {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        server_name: String,
+        #[arg(long)]
+        valid_tls_dir: PathBuf,
+        #[arg(long, default_value_t = 5)]
+        rounds: u32,
     },
     /// Build or verify a strict USTAR trial archive against a pinned catalog
     Package {
@@ -254,6 +265,19 @@ fn main() -> Result<()> {
         } => {
             let res = contracts::run_nft_boundary_offline_check(&repo_root, &evidence_dir)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::QuicAudit {
+            target,
+            server_name,
+            valid_tls_dir,
+            rounds,
+        } => {
+            let report = quic_audit::run_quic_audit(target, &server_name, &valid_tls_dir, rounds)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            anyhow::ensure!(
+                report.all_passed,
+                "one or more BSISA QUIC audit probes failed"
+            );
         }
         Commands::Package { op } => {
             let modes = default_trial_modes();

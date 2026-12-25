@@ -2,6 +2,7 @@
 //! Socket paths are never unlinked implicitly; use a fresh path on each start.
 use crate::{
     domain::{MeshCommand, Role, MAX_POLICY_TTL_SECS},
+    infra::node_tls::BsisaTransportCounters,
     usecase::ConsensusState,
 };
 use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
@@ -35,6 +36,14 @@ pub async fn serve(
     listener: UnixListener,
     state: Arc<Mutex<ConsensusState>>,
 ) -> anyhow::Result<()> {
+    serve_with_counters(listener, state, None).await
+}
+
+pub async fn serve_with_counters(
+    listener: UnixListener,
+    state: Arc<Mutex<ConsensusState>>,
+    counters: Option<Arc<BsisaTransportCounters>>,
+) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let path = listener
         .local_addr()?
@@ -52,6 +61,7 @@ pub async fn serve(
             continue;
         };
         let state = state.clone();
+        let counters = counters.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let result = tokio::time::timeout(Duration::from_secs(2), async {
@@ -104,7 +114,13 @@ pub async fn serve(
                             Err(error) => format!("ERROR {error}\n"),
                         },
                         b'Q' => st.ban_request_status(&request_id),
-                        b'S' => status_reply(st, index, ip),
+                        b'S' => {
+                            let mut out = status_reply(st, index, ip);
+                            if let Some(ref c) = counters {
+                                out.push_str(&c.snapshot_lines());
+                            }
+                            out
+                        }
                         _ => "ERROR unknown local command\n".into(),
                     }
                 }).await?;

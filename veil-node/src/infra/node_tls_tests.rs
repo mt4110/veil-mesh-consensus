@@ -345,3 +345,164 @@ async fn node_tls_rejects_cross_identity_rpc_wrong_server_and_revoked_leaf() -> 
     task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn bsisa_enforces_zero_rtt_rejection_quic_retry_and_counter_accounting() -> anyhow::Result<()>
+{
+    use std::sync::atomic::Ordering;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let root = directory();
+    let ca = Authority::new();
+    let (config, _) = config();
+    let server_dir = ca.bundle(&root.join("srv"), &config, "a");
+    let client_dir = ca.bundle(&root.join("cli"), &config, "b");
+    let server_tls = Arc::new(NodeTls::load(&server_dir, &config, "a")?);
+    server_tls.set_require_retry(true);
+    let server_ep = server_tls.make_endpoint("127.0.0.1:0".parse()?)?;
+    let server_addr = server_ep.local_addr()?;
+
+    let srv_ep_task = server_ep.clone();
+    let srv_tls_task = server_tls.clone();
+    let accept_task = tokio::spawn(async move {
+        while let Some(incoming) = srv_ep_task.accept().await {
+            if !incoming.remote_address_validated() && incoming.may_retry() {
+                srv_tls_task
+                    .counters()
+                    .retry_challenges_sent
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = incoming.retry();
+                continue;
+            }
+            if incoming.remote_address_validated() {
+                srv_tls_task
+                    .counters()
+                    .retry_validated_handshakes
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let c = srv_tls_task.counters();
+            tokio::spawn(async move {
+                match incoming.await {
+                    Ok(conn) => {
+                        c.handshakes_accepted.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        conn.close(0u32.into(), b"ok");
+                    }
+                    Err(_) => {
+                        c.handshakes_rejected.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    // Client configured with enable_early_data = true + in-memory session resumption
+    let ca_der = CertificateDer::from(std::fs::read(client_dir.join("ca.cert.der"))?);
+    let cert_der = CertificateDer::from(std::fs::read(client_dir.join("node.cert.der"))?);
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            std::fs::read(client_dir.join("node.key.der"))?,
+        ));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_der)?;
+    let mut client_crypto = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![cert_der], key_der)?;
+    client_crypto.enable_early_data = true;
+    client_crypto.resumption = rustls::client::Resumption::in_memory_sessions(16);
+    let client_cfg = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)?,
+    ));
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    client_ep.set_default_client_config(client_cfg);
+    let server_name = identity_name(config.context(), "a");
+
+    // Warmup + 3 active 0-RTT attempts: Retry must fire and 0-RTT must be rejected 3/3
+    let warmup = client_ep.connect(server_addr, &server_name)?.await?;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    warmup.close(0u32.into(), b"warmup");
+
+    let mut zero_rtt_accepted = 0u32;
+    for _ in 0..3 {
+        let connecting = client_ep.connect(server_addr, &server_name)?;
+        match connecting.into_0rtt() {
+            Ok((conn, fut)) => {
+                if fut.await {
+                    zero_rtt_accepted += 1;
+                }
+                conn.close(0u32.into(), b"0rtt");
+            }
+            Err(connecting) => {
+                let conn = connecting.await?;
+                conn.close(0u32.into(), b"1rtt");
+            }
+        }
+    }
+    client_ep.wait_idle().await;
+    assert_eq!(
+        zero_rtt_accepted, 0,
+        "server must reject all 0-RTT attempts"
+    );
+
+    let counters = server_tls.counters();
+    let retries_after_reused = counters.retry_challenges_sent.load(Ordering::Relaxed);
+    let validated_after_reused = counters.retry_validated_handshakes.load(Ordering::Relaxed);
+    assert!(
+        retries_after_reused >= 1,
+        "QUIC Retry challenge must fire for initial unvalidated client (got {retries_after_reused})"
+    );
+    assert!(
+        validated_after_reused >= 4,
+        "All 4 handshakes must be address-validated (got {validated_after_reused})"
+    );
+
+    // A brand-new client endpoint without cached NEW_TOKEN must trigger a fresh Retry challenge 1:1
+    let mut fresh_client = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    fresh_client.set_default_client_config(
+        NodeTls::load(&client_dir, &config, "b")?
+            .make_endpoint("127.0.0.1:0".parse()?)?
+            .local_addr()
+            .map(|_| {
+                let ca_der =
+                    CertificateDer::from(std::fs::read(client_dir.join("ca.cert.der")).unwrap());
+                let cert_der =
+                    CertificateDer::from(std::fs::read(client_dir.join("node.cert.der")).unwrap());
+                let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        std::fs::read(client_dir.join("node.key.der")).unwrap(),
+                    ),
+                );
+                let mut r = rustls::RootCertStore::empty();
+                r.add(ca_der).unwrap();
+                let mut c = rustls::ClientConfig::builder()
+                    .with_root_certificates(r)
+                    .with_client_auth_cert(vec![cert_der], key_der)
+                    .unwrap();
+                c.enable_early_data = false;
+                quinn::ClientConfig::new(Arc::new(
+                    quinn::crypto::rustls::QuicClientConfig::try_from(c).unwrap(),
+                ))
+            })?,
+    );
+    let conn = fresh_client.connect(server_addr, &server_name)?.await?;
+    conn.close(0u32.into(), b"fresh-ok");
+    fresh_client.wait_idle().await;
+    assert_eq!(
+        counters.retry_challenges_sent.load(Ordering::Relaxed),
+        retries_after_reused + 1,
+        "Fresh unvalidated client must trigger an additional QUIC Retry challenge 1:1"
+    );
+    assert!(counters.handshakes_accepted.load(Ordering::Relaxed) >= 5);
+
+    // Wrong identity counter accounting
+    let wrong_cert = CertificateDer::from(std::fs::read(client_dir.join("node.cert.der"))?);
+    assert!(server_tls.verify_certificates(&[wrong_cert], "c").is_err());
+    assert_eq!(counters.peer_identity_rejected.load(Ordering::Relaxed), 1);
+
+    let snap = counters.snapshot_lines();
+    assert!(snap.contains("quic_zero_rtt_enabled=false"));
+    assert!(snap.contains("quic_require_retry=true"));
+
+    server_ep.close(0u32.into(), b"done");
+    accept_task.abort();
+    Ok(())
+}

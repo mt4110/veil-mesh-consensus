@@ -1715,10 +1715,14 @@ dependencies = [
  "clap",
  "flate2",
  "libc",
+ "quinn",
+ "rcgen",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tar",
+ "tokio",
 ]
 
 [[package]]

@@ -5,4 +5,5 @@ pub mod contracts;
 pub mod daemon_flow;
 pub mod nix_rebuild;
 pub mod pki;
+pub mod quic_audit;
 pub mod wal_check;
