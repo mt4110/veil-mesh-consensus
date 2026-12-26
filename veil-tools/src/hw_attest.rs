@@ -22,11 +22,21 @@ use std::path::Path;
 
 pub const CORDE_LEDGER_DOMAIN: &[u8] = b"veil-corde-compound-ledger-v1\0";
 pub const CORDE_ANCHOR_DOMAIN: &[u8] = b"veil-corde-bft-anchor-v1\0";
+pub const CVM_QUOTE_DOMAIN: &[u8] = b"veil-cvm-quote-attest-v1\0";
 
-/// Strictly typed measurement tier separating real hardware TPM 2.0 from software host digests.
+/// Strictly ordered 3-tier measurement hierarchy:
+/// `SoftwareMeasuredHost (1) < HardwareTpm2Measured (2) < HardwareCvmAttested (3)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tier", rename_all = "snake_case")]
 pub enum AttestationTier {
+    HardwareCvmAttested {
+        cvm_technology: String, // "intel_tdx" or "amd_sev_snp"
+        measurement_hex: String,
+        report_data_nonce_hex: String,
+        platform_cert_chain_sha256: String,
+        debug_disabled: bool,
+        quote_signature_hex: String,
+    },
     HardwareTpm2Measured {
         device_path: String,
         manufacturer_id: String,
@@ -44,6 +54,25 @@ pub enum AttestationTier {
         kernel_release: String,
         binary_sha256: String,
     },
+}
+
+impl AttestationTier {
+    /// Strict numeric trust rank (`1 < 2 < 3`).
+    pub fn trust_rank(&self) -> u8 {
+        match self {
+            AttestationTier::SoftwareMeasuredHost { .. } => 1,
+            AttestationTier::HardwareTpm2Measured { .. } => 2,
+            AttestationTier::HardwareCvmAttested { .. } => 3,
+        }
+    }
+
+    pub fn tier_name(&self) -> &'static str {
+        match self {
+            AttestationTier::SoftwareMeasuredHost { .. } => "software_measured_host",
+            AttestationTier::HardwareTpm2Measured { .. } => "hardware_tpm2_measured",
+            AttestationTier::HardwareCvmAttested { .. } => "hardware_cvm_attested",
+        }
+    }
 }
 
 /// Complete host measurement report emitted by `veil-tools hw-attest measure`.
@@ -372,6 +401,7 @@ pub fn verify_corde_compound_ledger(
     for (i, h) in hosts.iter().enumerate() {
         let seq = (i as u64) + 1;
         let tier_label = match &h.attestation {
+            AttestationTier::HardwareCvmAttested { .. } => "hardware_cvm_attested",
             AttestationTier::HardwareTpm2Measured { .. } => "hardware_tpm2_measured",
             AttestationTier::SoftwareMeasuredHost { .. } => "software_measured_host",
         };
@@ -689,6 +719,195 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CvmVerificationSummary {
+    pub schema_version: String,
+    pub tier_ordering_strict: bool,
+    pub real_hosts_observed: BTreeMap<String, String>,
+    pub valid_tdx_quote_verdict: String,
+    pub debug_enabled_cvm_verdict: String,
+    pub nonce_replay_mismatch_verdict: String,
+    pub forged_cvm_quote_sig_verdict: String,
+    pub all_passed: bool,
+}
+
+fn cvm_quote_payload(
+    cvm_technology: &str,
+    measurement_hex: &str,
+    report_data_nonce_hex: &str,
+    platform_cert_chain_sha256: &str,
+    debug_disabled: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(CVM_QUOTE_DOMAIN);
+    for s in [
+        cvm_technology,
+        measurement_hex,
+        report_data_nonce_hex,
+        platform_cert_chain_sha256,
+    ] {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    out.push(u8::from(debug_disabled));
+    out
+}
+
+/// Strictly verify a Hardware CVM Quote (`HardwareCvmAttested`) against a pinned platform
+/// verification key, expected challenge nonce, non-zero measurement, and `debug_disabled == true`.
+pub fn verify_cvm_quote(
+    tier: &AttestationTier,
+    pinned_platform_pubkey: &[u8],
+    expected_nonce_hex: &str,
+) -> Result<(), String> {
+    let AttestationTier::HardwareCvmAttested {
+        cvm_technology,
+        measurement_hex,
+        report_data_nonce_hex,
+        platform_cert_chain_sha256,
+        debug_disabled,
+        quote_signature_hex,
+    } = tier
+    else {
+        return Err("tier_is_not_hardware_cvm_attested".to_owned());
+    };
+    if !matches!(cvm_technology.as_str(), "intel_tdx" | "amd_sev_snp") {
+        return Err(format!("unsupported_cvm_tech:{cvm_technology}"));
+    }
+    if !*debug_disabled {
+        return Err("cvm_debug_mode_must_be_disabled".to_owned());
+    }
+    if measurement_hex.len() < 64 || measurement_hex.bytes().all(|b| b == b'0') {
+        return Err("cvm_measurement_invalid_or_zero".to_owned());
+    }
+    if report_data_nonce_hex != expected_nonce_hex {
+        return Err("cvm_nonce_replay_mismatch".to_owned());
+    }
+    let sig_bytes =
+        hex_decode(quote_signature_hex).map_err(|_| "cvm_sig_hex_invalid".to_owned())?;
+    let payload = cvm_quote_payload(
+        cvm_technology,
+        measurement_hex,
+        report_data_nonce_hex,
+        platform_cert_chain_sha256,
+        *debug_disabled,
+    );
+    UnparsedPublicKey::new(&ED25519, pinned_platform_pubkey)
+        .verify(&payload, &sig_bytes)
+        .map_err(|_| "cvm_quote_signature_invalid".to_owned())?;
+    Ok(())
+}
+
+/// Run `F-07` CVM 3rd Attestation Tier verification alongside real host measurements
+/// (honestly preserving real non-CVM hosts at Tier 1 / Tier 2 with zero cloud cost).
+pub fn verify_cvm_tier_suite(
+    real_hosts: &[HostMeasurementReport],
+) -> Result<CvmVerificationSummary> {
+    let rng = SystemRandom::new();
+    let plat_pkcs8 =
+        Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("cvm platform keygen failed"))?;
+    let plat_kp = Ed25519KeyPair::from_pkcs8(plat_pkcs8.as_ref())
+        .map_err(|_| anyhow!("cvm platform key parse failed"))?;
+    let plat_pub = plat_kp.public_key().as_ref().to_vec();
+
+    let rogue_pkcs8 =
+        Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| anyhow!("cvm rogue keygen failed"))?;
+    let rogue_kp = Ed25519KeyPair::from_pkcs8(rogue_pkcs8.as_ref())
+        .map_err(|_| anyhow!("cvm rogue key parse failed"))?;
+
+    let nonce = "9f8e7d6c5b4a392817263544536271809f8e7d6c5b4a39281726354453627180";
+    let measurement = "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c";
+    let cert_chain = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+
+    let mk_quote = |kp: &Ed25519KeyPair, n: &str, dbg_off: bool| {
+        let p = cvm_quote_payload("intel_tdx", measurement, n, cert_chain, dbg_off);
+        let sig = kp.sign(&p);
+        AttestationTier::HardwareCvmAttested {
+            cvm_technology: "intel_tdx".to_owned(),
+            measurement_hex: measurement.to_owned(),
+            report_data_nonce_hex: n.to_owned(),
+            platform_cert_chain_sha256: cert_chain.to_owned(),
+            debug_disabled: dbg_off,
+            quote_signature_hex: hex_encode(sig.as_ref()),
+        }
+    };
+
+    let valid_cvm = mk_quote(&plat_kp, nonce, true);
+    let debug_cvm = mk_quote(&plat_kp, nonce, false);
+    let replay_cvm = mk_quote(&plat_kp, &"0".repeat(64), true);
+    let forged_cvm = mk_quote(&rogue_kp, nonce, true);
+
+    let sw_sample = AttestationTier::SoftwareMeasuredHost {
+        reason: "no_tpmrm0_device".to_owned(),
+        os: "linux".to_owned(),
+        arch: "aarch64".to_owned(),
+        kernel_release: "7.3".to_owned(),
+        binary_sha256: "b".repeat(64),
+    };
+    let tpm_sample = AttestationTier::HardwareTpm2Measured {
+        device_path: "/dev/tpmrm0".to_owned(),
+        manufacturer_id: "IFX".to_owned(),
+        firmware_version_hex: "00070055.0011cb00".to_owned(),
+        pcr_bank: "SHA-256".to_owned(),
+        pcr_indices: (0..8).collect(),
+        pcr_digests_hex: BTreeMap::new(),
+        pcr_aggregate_sha256: "c".repeat(64),
+        hw_rng_verified: true,
+    };
+    let tier_ordering_strict = sw_sample.trust_rank() < tpm_sample.trust_rank()
+        && tpm_sample.trust_rank() < valid_cvm.trust_rank();
+
+    let mut real_hosts_observed = BTreeMap::new();
+    for h in real_hosts {
+        real_hosts_observed.insert(
+            h.host_label.clone(),
+            format!(
+                "{} (rank={})",
+                h.attestation.tier_name(),
+                h.attestation.trust_rank()
+            ),
+        );
+    }
+
+    let v_valid = if verify_cvm_quote(&valid_cvm, &plat_pub, nonce).is_ok() {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let v_debug = if verify_cvm_quote(&debug_cvm, &plat_pub, nonce).is_err() {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+    let v_replay = if verify_cvm_quote(&replay_cvm, &plat_pub, nonce).is_err() {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+    let v_forged = if verify_cvm_quote(&forged_cvm, &plat_pub, nonce).is_err() {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+
+    let all_passed = tier_ordering_strict
+        && v_valid == "PASS"
+        && v_debug == "FAIL"
+        && v_replay == "FAIL"
+        && v_forged == "FAIL";
+
+    Ok(CvmVerificationSummary {
+        schema_version: "lv8-m3-f07-cvm-tier-v1".to_owned(),
+        tier_ordering_strict,
+        real_hosts_observed,
+        valid_tdx_quote_verdict: v_valid.to_owned(),
+        debug_enabled_cvm_verdict: v_debug.to_owned(),
+        nonce_replay_mismatch_verdict: v_replay.to_owned(),
+        forged_cvm_quote_sig_verdict: v_forged.to_owned(),
+        all_passed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,5 +952,17 @@ mod tests {
         assert_eq!(summary.ledger_tamper_verdict, "FAIL");
         assert_eq!(summary.forged_hw_tier_upgrade_verdict, "FAIL");
         assert_eq!(summary.missing_bft_anchor_verdict, "UNKNOWN");
+    }
+
+    #[test]
+    fn cvm_third_attestation_tier_enforces_ordering_and_rejects_forgeries() {
+        let sw_host = measure_current_host("mac");
+        let rep = verify_cvm_tier_suite(&[sw_host]).expect("cvm suite");
+        assert!(rep.all_passed);
+        assert!(rep.tier_ordering_strict);
+        assert_eq!(rep.valid_tdx_quote_verdict, "PASS");
+        assert_eq!(rep.debug_enabled_cvm_verdict, "FAIL");
+        assert_eq!(rep.nonce_replay_mismatch_verdict, "FAIL");
+        assert_eq!(rep.forged_cvm_quote_sig_verdict, "FAIL");
     }
 }

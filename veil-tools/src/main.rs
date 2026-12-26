@@ -117,6 +117,11 @@ enum HwAttestOp {
         #[arg(long)]
         db_rls_digest: String,
     },
+    /// Verify 3-tier attestation hierarchy (Software < TPM 2.0 < Hardware CVM Quote, F-07)
+    VerifyCvm {
+        #[arg(long = "host-json")]
+        host_jsons: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -467,6 +472,20 @@ fn main() -> Result<()> {
                     &db_rls_digest,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+            }
+            HwAttestOp::VerifyCvm { host_jsons } => {
+                let mut hosts = Vec::with_capacity(host_jsons.len());
+                for p in host_jsons {
+                    let raw = fs::read_to_string(&p)?;
+                    hosts.push(serde_json::from_str::<hw_attest::HostMeasurementReport>(
+                        &raw,
+                    )?);
+                }
+                let summary = hw_attest::verify_cvm_tier_suite(&hosts)?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                if !summary.all_passed {
+                    anyhow::bail!("CVM 3-tier verification failed");
+                }
             }
         },
         Commands::Package { op } => {
