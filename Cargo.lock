@@ -1678,14 +1678,14 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "veil-common"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "veil-node"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "aya",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "veil-tools"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1942,7 +1942,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
