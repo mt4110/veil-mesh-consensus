@@ -3,6 +3,7 @@
 
 pub mod contracts;
 pub mod daemon_flow;
+pub mod hw_attest;
 pub mod m2_paradox;
 pub mod nix_rebuild;
 pub mod pki;

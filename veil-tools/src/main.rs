@@ -1,7 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::PathBuf};
-use veil_tools::{contracts, daemon_flow, m2_paradox, nix_rebuild, pki, quic_audit, wal_check};
+use veil_tools::{
+    contracts, daemon_flow, hw_attest, m2_paradox, nix_rebuild, pki, quic_audit, wal_check,
+};
 
 #[derive(Parser)]
 #[command(
@@ -87,10 +89,33 @@ enum Commands {
         #[command(subcommand)]
         op: M2ParadoxOp,
     },
+    /// Hardware TPM 2.0 measurement (/dev/tpmrm0) and CORDE compound attestation ledger (K-09)
+    HwAttest {
+        #[command(subcommand)]
+        op: HwAttestOp,
+    },
     /// Build or verify a strict USTAR trial archive against a pinned catalog
     Package {
         #[command(subcommand)]
         op: PackageOp,
+    },
+}
+
+#[derive(Subcommand)]
+enum HwAttestOp {
+    /// Measure this host honestly (real /dev/tpmrm0 TPM 2.0 when available, else SoftwareMeasuredHost)
+    Measure {
+        #[arg(long)]
+        host_label: String,
+    },
+    /// Verify CORDE "Confine or Declare" compound attestation ledger over 4-host measurements
+    VerifyCorde {
+        #[arg(long = "host-json", required = true)]
+        host_jsons: Vec<PathBuf>,
+        #[arg(long)]
+        proxy_mcp_digest: String,
+        #[arg(long)]
+        db_rls_digest: String,
     },
 }
 
@@ -417,6 +442,31 @@ fn main() -> Result<()> {
                     expected_workload_id.as_deref(),
                 )?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        },
+        Commands::HwAttest { op } => match op {
+            HwAttestOp::Measure { host_label } => {
+                let report = hw_attest::measure_current_host(&host_label);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            HwAttestOp::VerifyCorde {
+                host_jsons,
+                proxy_mcp_digest,
+                db_rls_digest,
+            } => {
+                let mut hosts = Vec::with_capacity(host_jsons.len());
+                for p in host_jsons {
+                    let raw = fs::read_to_string(&p)?;
+                    hosts.push(serde_json::from_str::<hw_attest::HostMeasurementReport>(
+                        &raw,
+                    )?);
+                }
+                let summary = hw_attest::verify_corde_compound_ledger(
+                    &hosts,
+                    &proxy_mcp_digest,
+                    &db_rls_digest,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
             }
         },
         Commands::Package { op } => {
