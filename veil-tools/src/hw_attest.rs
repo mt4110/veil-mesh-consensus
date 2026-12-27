@@ -32,11 +32,34 @@ pub const CORDE_LEDGER_DOMAIN: &[u8] = b"veil-corde-compound-ledger-v1\0";
 pub const CORDE_ANCHOR_DOMAIN: &[u8] = b"veil-corde-bft-anchor-v1\0";
 pub const CVM_QUOTE_DOMAIN: &[u8] = b"veil-cvm-quote-attest-v1\0";
 
-/// Strictly ordered 3-tier measurement hierarchy:
-/// `SoftwareMeasuredHost (1) < HardwareTpm2Measured (2) < HardwareCvmAttested (3)`.
+/// Strictly ordered 4-tier measurement hierarchy:
+/// `SoftwareMeasuredHost (1) < HardwareTpm2Measured (2) < HardwareCvmAttested (3)
+///  == HardwareArmCcaRealm (3) < HardwareCompositeTeeAttested (4)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tier", rename_all = "snake_case")]
 pub enum AttestationTier {
+    HardwareCompositeTeeAttested {
+        cpu_tee_technology: String,
+        cpu_measurement_hex: String,
+        gpu_tee_model: String,
+        gpu_cc_mode_enabled: bool,
+        gpu_rim_hex: String,
+        process_enclave_measurement_hex: String,
+        guest_memory_dump_disabled: bool,
+        shared_session_nonce_hex: String,
+        cpu_quote_sig_hex: String,
+        gpu_attest_sig_hex: String,
+        process_tee_sig_hex: String,
+    },
+    HardwareArmCcaRealm {
+        platform_profile: String,
+        lifecycle_state: String,
+        rim_sha256_hex: String,
+        rem_digests_hex: [String; 4],
+        rpv_hex: String,
+        platform_token_sig_hex: String,
+        realm_token_sig_hex: String,
+    },
     HardwareCvmAttested {
         cvm_technology: String, // "intel_tdx" or "amd_sev_snp"
         measurement_hex: String,
@@ -65,12 +88,14 @@ pub enum AttestationTier {
 }
 
 impl AttestationTier {
-    /// Strict numeric trust rank (`1 < 2 < 3`).
+    /// Strict numeric trust rank (`1 < 2 < 3 == 3 < 4`).
     pub fn trust_rank(&self) -> u8 {
         match self {
             AttestationTier::SoftwareMeasuredHost { .. } => 1,
             AttestationTier::HardwareTpm2Measured { .. } => 2,
-            AttestationTier::HardwareCvmAttested { .. } => 3,
+            AttestationTier::HardwareCvmAttested { .. }
+            | AttestationTier::HardwareArmCcaRealm { .. } => 3,
+            AttestationTier::HardwareCompositeTeeAttested { .. } => 4,
         }
     }
 
@@ -79,6 +104,10 @@ impl AttestationTier {
             AttestationTier::SoftwareMeasuredHost { .. } => "software_measured_host",
             AttestationTier::HardwareTpm2Measured { .. } => "hardware_tpm2_measured",
             AttestationTier::HardwareCvmAttested { .. } => "hardware_cvm_attested",
+            AttestationTier::HardwareArmCcaRealm { .. } => "hardware_arm_cca_realm",
+            AttestationTier::HardwareCompositeTeeAttested { .. } => {
+                "hardware_composite_tee_attested"
+            }
         }
     }
 }
@@ -408,11 +437,7 @@ pub fn verify_corde_compound_ledger(
     let mut prev = "0".repeat(64);
     for (i, h) in hosts.iter().enumerate() {
         let seq = (i as u64) + 1;
-        let tier_label = match &h.attestation {
-            AttestationTier::HardwareCvmAttested { .. } => "hardware_cvm_attested",
-            AttestationTier::HardwareTpm2Measured { .. } => "hardware_tpm2_measured",
-            AttestationTier::SoftwareMeasuredHost { .. } => "software_measured_host",
-        };
+        let tier_label = h.attestation.tier_name();
         let payload_sha = sha256_hex(format!("declared-payload-{seq}").as_bytes());
         let mode = if i % 2 == 0 {
             "confined"

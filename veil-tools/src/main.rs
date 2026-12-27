@@ -2,7 +2,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::PathBuf};
 use veil_tools::{
-    contracts, daemon_flow, hw_attest, m2_paradox, nix_rebuild, pki, quic_audit, wal_check,
+    contracts, daemon_flow, hw_attest, m2_paradox, nix_rebuild, pki, quic_audit, tier4_tee,
+    wal_check,
 };
 
 #[derive(Parser)]
@@ -124,6 +125,11 @@ enum HwAttestOp {
     },
     /// Verify 3-tier X.509 CVM certificate chain (Root -> Intermediate -> Leaf PCK/VCEK + CRL, Q-06a)
     VerifyCvmX509,
+    /// Verify Lv 11 Tier-4 ARM CCA (Fasco) & CPU/GPU Composite TEE (EnclaveX) attestation suite
+    VerifyTier4 {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -494,6 +500,22 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
                 if !summary.all_passed {
                     anyhow::bail!("CVM 3-tier X.509 certificate chain verification failed");
+                }
+            }
+            HwAttestOp::VerifyTier4 { out } => {
+                let summary = tier4_tee::verify_lv11_tier4_suite()?;
+                let text = serde_json::to_string_pretty(&summary)?;
+                if let Some(p) = out {
+                    if let Some(parent) = p.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(&p, format!("{text}\n"))?;
+                }
+                println!("{text}");
+                if !summary.all_passed {
+                    anyhow::bail!("Lv 11 Tier-4 ARM CCA / EnclaveX verification failed");
                 }
             }
         },
