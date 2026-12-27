@@ -34,9 +34,17 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 use usecase::ConsensusState;
 
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("VEIL_BUILD_GIT_SHA"),
+    ")"
+);
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "veil-node",
+    version = VERSION,
     group(clap::ArgGroup::new("operation").args(["init_approver", "approve_ban_ip", "approve_unban_ip", "submit_approval", "init_key", "init_state", "print_tls_name", "check_tls", "bypass_local", "ban_ip", "request_ban_ip", "status_local", "tui", "tui_demo", "rogue_udp_flood"]).multiple(false)),
     about = "veil-mesh-consensus QUIC & eBPF node daemon (Clean Architecture)"
 )]

@@ -41,8 +41,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
+      - name: Verify tag matches Cargo.toml
+        id: verify_version
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "veil-tools") | .version')"
+          expected_tag="v${version}"
+          echo "Cargo.toml veil-tools version: ${version} (expected tag: ${expected_tag})"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* && "${GITHUB_REF_NAME:-}" != "${expected_tag}" ]]; then
+            echo "ERROR: Tag '${GITHUB_REF_NAME}' does not match Cargo.toml version '${version}' (expected '${expected_tag}')" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "${version}" >> "$GITHUB_OUTPUT"
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p veil-tools --bin veil-tools
+      - name: Verify built binary version
+        run: |
+          set -euo pipefail
+          version="${{ steps.verify_version.outputs.version }}"
+          bin="target/${{ matrix.target }}/release/veil-tools"
+          host_os="$(uname -s)"
+          host_arch="$(uname -m)"
+          is_native=false
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-*) [[ "$host_os" == "Linux" && "$host_arch" == "x86_64" ]] && is_native=true ;;
+            aarch64-unknown-linux-*) [[ "$host_os" == "Linux" && ( "$host_arch" == "aarch64" || "$host_arch" == "arm64" ) ]] && is_native=true ;;
+            aarch64-apple-darwin) [[ "$host_os" == "Darwin" && "$host_arch" == "arm64" ]] && is_native=true ;;
+            x86_64-apple-darwin) [[ "$host_os" == "Darwin" && "$host_arch" == "x86_64" ]] && is_native=true ;;
+          esac
+          if [[ "$is_native" == "true" ]]; then
+            actual_version="$("$bin" --version)"
+            echo "Built binary --version: $actual_version"
+            if [[ "$actual_version" != *"$version"* ]]; then
+              echo "ERROR: Built binary --version '$actual_version' does not contain expected version '$version'" >&2
+              exit 1
+            fi
+          else
+            echo "Skipping --version execution check for cross-compiled target ${{ matrix.target }} on ${host_os}/${host_arch}"
+          fi
       - name: Package and checksum
         id: package
         env:

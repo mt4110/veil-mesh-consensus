@@ -6,9 +6,17 @@ use veil_tools::{
     wal_check,
 };
 
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("VEIL_BUILD_GIT_SHA"),
+    ")"
+);
+
 #[derive(Parser)]
 #[command(
     name = "veil-tools",
+    version = VERSION,
     about = "Pure-Rust PKI, WAL, daemon acceptance, and verification tools for veil-mesh-consensus"
 )]
 struct Cli {
