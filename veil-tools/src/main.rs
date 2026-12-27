@@ -122,6 +122,8 @@ enum HwAttestOp {
         #[arg(long = "host-json")]
         host_jsons: Vec<PathBuf>,
     },
+    /// Verify 3-tier X.509 CVM certificate chain (Root -> Intermediate -> Leaf PCK/VCEK + CRL, Q-06a)
+    VerifyCvmX509,
 }
 
 #[derive(Subcommand)]
@@ -485,6 +487,13 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
                 if !summary.all_passed {
                     anyhow::bail!("CVM 3-tier verification failed");
+                }
+            }
+            HwAttestOp::VerifyCvmX509 => {
+                let summary = hw_attest::verify_cvm_x509_chain_suite()?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                if !summary.all_passed {
+                    anyhow::bail!("CVM 3-tier X.509 certificate chain verification failed");
                 }
             }
         },

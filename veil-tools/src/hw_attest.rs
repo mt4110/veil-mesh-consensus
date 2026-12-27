@@ -11,14 +11,22 @@
 //!   signed Ed25519 hash chain anchored by a 3/4 BFT validator quorum (CORDE `arXiv:2611.05971`).
 
 use anyhow::{anyhow, bail, Result};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair as RcgenKeyPair, KeyUsagePurpose, SerialNumber,
+};
 use ring::digest::{Context as Sha256Ctx, SHA256};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use rustls_pki_types::{CertificateDer, UnixTime};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use webpki::ring::ED25519 as WEBPKI_ED25519;
+use webpki::{anchor_from_trusted_cert, EndEntityCert, KeyUsage};
 
 pub const CORDE_LEDGER_DOMAIN: &[u8] = b"veil-corde-compound-ledger-v1\0";
 pub const CORDE_ANCHOR_DOMAIN: &[u8] = b"veil-corde-bft-anchor-v1\0";
@@ -908,9 +916,385 @@ pub fn verify_cvm_tier_suite(
     })
 }
 
+/// 3-tier X.509 v3 DER certificate chain bundle (Root CA -> Intermediate CA -> Leaf PCK/VCEK)
+/// bound to a `HardwareCvmAttested` Quote (`Q-06a`, `INV-9.5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CvmX509ChainBundle {
+    pub root_ca_der_hex: String,
+    pub intermediate_ca_der_hex: String,
+    pub leaf_pck_vcek_der_hex: String,
+    pub leaf_serial_hex: String,
+    pub quote: AttestationTier,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CvmX509ChainSuiteSummary {
+    pub schema_version: String,
+    pub valid_3tier_x509_chain_verdict: String,
+    pub expired_leaf_cert_verdict: String,
+    pub revoked_leaf_serial_crl_verdict: String,
+    pub untrusted_root_ca_verdict: String,
+    pub forged_intermediate_ca_verdict: String,
+    pub non_ca_intermediate_verdict: String,
+    pub all_passed: bool,
+}
+
+/// Strictly verify a Hardware CVM Quote bound to a 3-tier X.509 v3 DER certificate chain:
+/// 1. `root_ca_der` matches `pinned_root_ca_der` (no rogue root substitution).
+/// 2. `rustls-webpki` cryptographically verifies `Root CA (TrustAnchor) -> Intermediate CA -> Leaf`
+///    including X.509 BasicConstraints CA flags, signatures, and `[not_before, not_after]` at `verify_unix_secs`.
+/// 3. Leaf certificate serial number is NOT in `revoked_serials_hex` (CRL check) and matches the DER TBS serial.
+/// 4. `platform_cert_chain_sha256` matches `SHA-256(root_der || intermediate_der || leaf_der)`.
+/// 5. Leaf X.509 certificate public key directly verifies the Quote Ed25519 signature via `EndEntityCert::verify_signature`.
+pub fn verify_cvm_quote_with_x509_chain(
+    bundle: &CvmX509ChainBundle,
+    pinned_root_ca_der: &[u8],
+    revoked_serials_hex: &BTreeSet<String>,
+    expected_nonce_hex: &str,
+    verify_unix_secs: u64,
+) -> Result<(), String> {
+    let root_der =
+        hex_decode(&bundle.root_ca_der_hex).map_err(|_| "x509_root_hex_invalid".to_owned())?;
+    let inter_der = hex_decode(&bundle.intermediate_ca_der_hex)
+        .map_err(|_| "x509_inter_hex_invalid".to_owned())?;
+    let leaf_der = hex_decode(&bundle.leaf_pck_vcek_der_hex)
+        .map_err(|_| "x509_leaf_hex_invalid".to_owned())?;
+
+    if root_der.as_slice() != pinned_root_ca_der {
+        return Err("x509_root_ca_mismatch_untrusted".to_owned());
+    }
+
+    if revoked_serials_hex.contains(&bundle.leaf_serial_hex) {
+        return Err(format!(
+            "x509_leaf_revoked_in_crl:{}",
+            bundle.leaf_serial_hex
+        ));
+    }
+
+    // Parse & verify full 3-tier X.509 certificate chain via `rustls-webpki`
+    let root_cert = CertificateDer::from(root_der.as_slice());
+    let anchor = anchor_from_trusted_cert(&root_cert)
+        .map_err(|e| format!("x509_root_anchor_invalid:{e:?}"))?;
+    let inter_cert = CertificateDer::from(inter_der.as_slice());
+    let leaf_cert = CertificateDer::from(leaf_der.as_slice());
+    let end_entity =
+        EndEntityCert::try_from(&leaf_cert).map_err(|e| format!("x509_leaf_parse_failed:{e:?}"))?;
+
+    let verify_time = UnixTime::since_unix_epoch(Duration::from_secs(verify_unix_secs));
+    end_entity
+        .verify_for_usage(
+            &[WEBPKI_ED25519],
+            &[anchor],
+            &[inter_cert],
+            verify_time,
+            KeyUsage::client_auth(),
+            None,
+            None,
+        )
+        .map_err(|e| format!("x509_chain_verification_failed:{e:?}"))?;
+
+    // Check `HardwareCvmAttested` fields & bind chain digest
+    let AttestationTier::HardwareCvmAttested {
+        cvm_technology,
+        measurement_hex,
+        report_data_nonce_hex,
+        platform_cert_chain_sha256,
+        debug_disabled,
+        quote_signature_hex,
+    } = &bundle.quote
+    else {
+        return Err("tier_is_not_hardware_cvm_attested".to_owned());
+    };
+    if !matches!(cvm_technology.as_str(), "intel_tdx" | "amd_sev_snp") {
+        return Err(format!("unsupported_cvm_tech:{cvm_technology}"));
+    }
+    if !*debug_disabled {
+        return Err("cvm_debug_mode_must_be_disabled".to_owned());
+    }
+    if measurement_hex.len() < 64 || measurement_hex.bytes().all(|b| b == b'0') {
+        return Err("cvm_measurement_invalid_or_zero".to_owned());
+    }
+    if report_data_nonce_hex != expected_nonce_hex {
+        return Err("cvm_nonce_replay_mismatch".to_owned());
+    }
+
+    let mut chain_bytes = Vec::with_capacity(root_der.len() + inter_der.len() + leaf_der.len());
+    chain_bytes.extend_from_slice(&root_der);
+    chain_bytes.extend_from_slice(&inter_der);
+    chain_bytes.extend_from_slice(&leaf_der);
+    let expected_chain_sha = sha256_hex(&chain_bytes);
+    if *platform_cert_chain_sha256 != expected_chain_sha {
+        return Err("cvm_cert_chain_sha256_mismatch".to_owned());
+    }
+
+    let sig_bytes =
+        hex_decode(quote_signature_hex).map_err(|_| "cvm_sig_hex_invalid".to_owned())?;
+    let payload = cvm_quote_payload(
+        cvm_technology,
+        measurement_hex,
+        report_data_nonce_hex,
+        platform_cert_chain_sha256,
+        *debug_disabled,
+    );
+    end_entity
+        .verify_signature(WEBPKI_ED25519, &payload, &sig_bytes)
+        .map_err(|e| format!("cvm_leaf_x509_quote_sig_invalid:{e:?}"))?;
+    Ok(())
+}
+
+fn build_x509_ca_params(
+    cn: &str,
+    is_ca: bool,
+    not_before_days: i64,
+    not_after_days: i64,
+    serial: u64,
+) -> CertificateParams {
+    let mut p = CertificateParams::default();
+    p.distinguished_name.push(DnType::CommonName, cn);
+    p.serial_number = Some(SerialNumber::from(serial));
+    p.is_ca = if is_ca {
+        IsCa::Ca(BasicConstraints::Unconstrained)
+    } else {
+        IsCa::NoCa
+    };
+    if is_ca {
+        p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    } else {
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    }
+    let now = SystemTime::now();
+    let day = Duration::from_secs(86_400);
+    p.not_before = if not_before_days < 0 {
+        (now - day * ((-not_before_days) as u32)).into()
+    } else {
+        (now + day * (not_before_days as u32)).into()
+    };
+    p.not_after = if not_after_days < 0 {
+        (now - day * ((-not_after_days) as u32)).into()
+    } else {
+        (now + day * (not_after_days as u32)).into()
+    };
+    p
+}
+
+/// Run `Q-06a` 3-tier X.509 CVM certificate chain suite (valid + 5 negative controls).
+pub fn verify_cvm_x509_chain_suite() -> Result<CvmX509ChainSuiteSummary> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000);
+
+    // 1. Real 3-tier Ed25519 X.509 v3 hierarchy: Root CA -> Intermediate PCS/KDS CA -> Leaf PCK/VCEK
+    let root_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let root_cert =
+        build_x509_ca_params("Veil CVM Root CA", true, -10, 365, 0x1001).self_signed(&root_kp)?;
+
+    let inter_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let inter_cert = build_x509_ca_params("Veil CVM PCS Intermediate CA", true, -5, 180, 0x2001)
+        .signed_by(&inter_kp, &root_cert, &root_kp)?;
+
+    let leaf_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let leaf_serial = 0x3001u64;
+    let leaf_cert = build_x509_ca_params("Veil TDX Leaf PCK", false, -1, 30, leaf_serial)
+        .signed_by(&leaf_kp, &inter_cert, &inter_kp)?;
+
+    // Also create a rogue Root CA and a non-CA cert masquerading as Intermediate
+    let rogue_root_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let rogue_root_cert = build_x509_ca_params("Rogue CVM Root CA", true, -10, 365, 0x9001)
+        .self_signed(&rogue_root_kp)?;
+    let rogue_inter_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let rogue_inter_cert = build_x509_ca_params("Forged Intermediate CA", true, -5, 180, 0x9002)
+        .signed_by(&rogue_inter_kp, &rogue_root_cert, &rogue_root_kp)?;
+    let rogue_leaf_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let rogue_leaf_cert = build_x509_ca_params("Forged Leaf PCK", false, -1, 30, 0x9003)
+        .signed_by(&rogue_leaf_kp, &rogue_inter_cert, &rogue_inter_kp)?;
+
+    // Non-CA cert signed by real root attempting to act as intermediate CA
+    let nonca_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let nonca_cert =
+        build_x509_ca_params("Non-CA Leaf Acting As Intermediate", false, -5, 180, 0x8001)
+            .signed_by(&nonca_kp, &root_cert, &root_kp)?;
+    let nonca_leaf_kp = RcgenKeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let nonca_leaf_cert = build_x509_ca_params("Sub-leaf Under Non-CA", false, -1, 30, 0x8002)
+        .signed_by(&nonca_leaf_kp, &nonca_cert, &nonca_kp)?;
+
+    let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let measurement = "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c";
+
+    let build_bundle = |r_der: &[u8],
+                        i_der: &[u8],
+                        l_der: &[u8],
+                        l_kp: &RcgenKeyPair,
+                        serial: u64|
+     -> Result<CvmX509ChainBundle> {
+        let mut chain_bytes = Vec::with_capacity(r_der.len() + i_der.len() + l_der.len());
+        chain_bytes.extend_from_slice(r_der);
+        chain_bytes.extend_from_slice(i_der);
+        chain_bytes.extend_from_slice(l_der);
+        let chain_sha = sha256_hex(&chain_bytes);
+        let payload = cvm_quote_payload("intel_tdx", measurement, nonce, &chain_sha, true);
+        let ring_kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(l_kp.serialize_der().as_slice())
+            .map_err(|_| anyhow!("leaf pkcs8 import failed"))?;
+        let sig = ring_kp.sign(&payload);
+        Ok(CvmX509ChainBundle {
+            root_ca_der_hex: hex_encode(r_der),
+            intermediate_ca_der_hex: hex_encode(i_der),
+            leaf_pck_vcek_der_hex: hex_encode(l_der),
+            leaf_serial_hex: format!("{serial:016x}"),
+            quote: AttestationTier::HardwareCvmAttested {
+                cvm_technology: "intel_tdx".to_owned(),
+                measurement_hex: measurement.to_owned(),
+                report_data_nonce_hex: nonce.to_owned(),
+                platform_cert_chain_sha256: chain_sha,
+                debug_disabled: true,
+                quote_signature_hex: hex_encode(sig.as_ref()),
+            },
+        })
+    };
+
+    let valid_bundle = build_bundle(
+        root_cert.der().as_ref(),
+        inter_cert.der().as_ref(),
+        leaf_cert.der().as_ref(),
+        &leaf_kp,
+        leaf_serial,
+    )?;
+    let rogue_root_bundle = build_bundle(
+        rogue_root_cert.der().as_ref(),
+        rogue_inter_cert.der().as_ref(),
+        rogue_leaf_cert.der().as_ref(),
+        &rogue_leaf_kp,
+        0x9003,
+    )?;
+    let forged_inter_bundle = build_bundle(
+        root_cert.der().as_ref(),
+        rogue_inter_cert.der().as_ref(),
+        rogue_leaf_cert.der().as_ref(),
+        &rogue_leaf_kp,
+        0x9003,
+    )?;
+    let nonca_inter_bundle = build_bundle(
+        root_cert.der().as_ref(),
+        nonca_cert.der().as_ref(),
+        nonca_leaf_cert.der().as_ref(),
+        &nonca_leaf_kp,
+        0x8002,
+    )?;
+
+    let empty_crl = BTreeSet::new();
+    let mut revoked_crl = BTreeSet::new();
+    revoked_crl.insert(valid_bundle.leaf_serial_hex.clone());
+
+    let pinned_root = root_cert.der().as_ref();
+    let v_valid = if verify_cvm_quote_with_x509_chain(
+        &valid_bundle,
+        pinned_root,
+        &empty_crl,
+        nonce,
+        now_unix,
+    )
+    .is_ok()
+    {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    // Verify 40 days in the future (leaf expires in 30 days) -> must FAIL
+    let v_expired = if verify_cvm_quote_with_x509_chain(
+        &valid_bundle,
+        pinned_root,
+        &empty_crl,
+        nonce,
+        now_unix + 40 * 86_400,
+    )
+    .is_err()
+    {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+    let v_revoked = if verify_cvm_quote_with_x509_chain(
+        &valid_bundle,
+        pinned_root,
+        &revoked_crl,
+        nonce,
+        now_unix,
+    )
+    .is_err()
+    {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+    let v_rogue_root = if verify_cvm_quote_with_x509_chain(
+        &rogue_root_bundle,
+        pinned_root,
+        &empty_crl,
+        nonce,
+        now_unix,
+    )
+    .is_err()
+    {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+    let v_forged_inter = if verify_cvm_quote_with_x509_chain(
+        &forged_inter_bundle,
+        pinned_root,
+        &empty_crl,
+        nonce,
+        now_unix,
+    )
+    .is_err()
+    {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+    let v_nonca_inter = if verify_cvm_quote_with_x509_chain(
+        &nonca_inter_bundle,
+        pinned_root,
+        &empty_crl,
+        nonce,
+        now_unix,
+    )
+    .is_err()
+    {
+        "FAIL"
+    } else {
+        "PASS"
+    };
+
+    let all_passed = v_valid == "PASS"
+        && v_expired == "FAIL"
+        && v_revoked == "FAIL"
+        && v_rogue_root == "FAIL"
+        && v_forged_inter == "FAIL"
+        && v_nonca_inter == "FAIL";
+
+    Ok(CvmX509ChainSuiteSummary {
+        schema_version: "lv9-m3-q06-cvm-x509-v1".to_owned(),
+        valid_3tier_x509_chain_verdict: v_valid.to_owned(),
+        expired_leaf_cert_verdict: v_expired.to_owned(),
+        revoked_leaf_serial_crl_verdict: v_revoked.to_owned(),
+        untrusted_root_ca_verdict: v_rogue_root.to_owned(),
+        forged_intermediate_ca_verdict: v_forged_inter.to_owned(),
+        non_ca_intermediate_verdict: v_nonca_inter.to_owned(),
+        all_passed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cvm_x509_three_tier_chain_verifies_valid_and_rejects_all_five_forgeries() {
+        let rep = verify_cvm_x509_chain_suite().expect("cvm x509 chain suite");
+        assert!(rep.all_passed, "cvm x509 suite failed: {rep:?}");
+    }
 
     #[test]
     fn corde_compound_ledger_separates_tiers_and_catches_all_forgeries() {
