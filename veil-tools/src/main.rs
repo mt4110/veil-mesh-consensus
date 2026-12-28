@@ -2,8 +2,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::PathBuf};
 use veil_tools::{
-    contracts, daemon_flow, hw_attest, m2_paradox, nix_rebuild, pki, quic_audit, tier4_tee,
-    wal_check,
+    active_mesh, contracts, daemon_flow, hw_attest, m2_paradox, nix_rebuild, pki, quic_audit,
+    tier4_tee, wal_check,
 };
 
 const VERSION: &str = concat!(
@@ -107,6 +107,133 @@ enum Commands {
     Package {
         #[command(subcommand)]
         op: PackageOp,
+    },
+    /// Generate Ed25519 keypair for a 3-host active defense BFT mesh node
+    MeshKeygen {
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        out_secret: PathBuf,
+        #[arg(long)]
+        out_public: PathBuf,
+    },
+    /// Run a 3-host active defense BFT mesh peer daemon over TCP + TLS 1.3 with pinned Ed25519
+    MeshPeer {
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        listen: SocketAddr,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        revoke_hook: Option<PathBuf>,
+    },
+    /// Active defense BFT mesh client (trigger, equivocate, forged-revoke, replay, sync, status)
+    MeshClient {
+        #[command(subcommand)]
+        op: MeshClientOp,
+    },
+}
+
+#[derive(Subcommand)]
+enum MeshClientOp {
+    /// Trigger an authenticated alert and quorum revocation across the mesh
+    Trigger {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Send two conflicting signed votes for the same (epoch, seq) to test slashing
+    Equivocate {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        session_a: String,
+        #[arg(long)]
+        session_b: String,
+    },
+    /// Send a 1-of-N under-quorum RevokeCommand to verify fail-closed rejection
+    ForgedRevoke {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        session: String,
+    },
+    /// Send an alert with an explicit nonce and epoch/seq to test replay rejection
+    Replay {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        nonce_hex: String,
+        #[arg(long)]
+        session: String,
+    },
+    /// Instruct a recovering peer to pull and verify missed QCs & WAL entries from another peer
+    Sync {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        from_peer: SocketAddr,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+    },
+    /// Query status, WAL tip, revoked sessions, slash events, and receipts of a mesh peer
+    Status {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        peers: PathBuf,
     },
 }
 
@@ -550,6 +677,145 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::MeshKeygen {
+            node_id,
+            out_secret,
+            out_public,
+        } => {
+            let out = active_mesh::run_mesh_keygen(&node_id, &out_secret, &out_public)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Commands::MeshPeer {
+            node_id,
+            listen,
+            secret_key,
+            peers,
+            state_dir,
+            revoke_hook,
+        } => {
+            active_mesh::run_mesh_peer_blocking(
+                &node_id,
+                listen,
+                &secret_key,
+                &peers,
+                &state_dir,
+                revoke_hook,
+            )?;
+        }
+        Commands::MeshClient { op } => match op {
+            MeshClientOp::Trigger {
+                target,
+                node_id,
+                secret_key,
+                peers,
+                epoch,
+                seq,
+                session,
+                reason,
+            } => {
+                let resp = active_mesh::client_trigger(
+                    &target.to_string(),
+                    &node_id,
+                    &secret_key,
+                    &peers,
+                    epoch,
+                    seq,
+                    &session,
+                    &reason,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MeshClientOp::Equivocate {
+                target,
+                node_id,
+                secret_key,
+                peers,
+                epoch,
+                seq,
+                session_a,
+                session_b,
+            } => {
+                let (first, second) = active_mesh::client_equivocate(
+                    &target.to_string(),
+                    &node_id,
+                    &secret_key,
+                    &peers,
+                    epoch,
+                    seq,
+                    &session_a,
+                    &session_b,
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "first": first,
+                        "second": second,
+                    }))?
+                );
+            }
+            MeshClientOp::ForgedRevoke {
+                target,
+                node_id,
+                secret_key,
+                peers,
+                epoch,
+                seq,
+                session,
+            } => {
+                let resp = active_mesh::client_forged_revoke(
+                    &target.to_string(),
+                    &node_id,
+                    &secret_key,
+                    &peers,
+                    epoch,
+                    seq,
+                    &session,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MeshClientOp::Replay {
+                target,
+                node_id,
+                secret_key,
+                peers,
+                epoch,
+                seq,
+                nonce_hex,
+                session,
+            } => {
+                let resp = active_mesh::client_replay(
+                    &target.to_string(),
+                    &node_id,
+                    &secret_key,
+                    &peers,
+                    epoch,
+                    seq,
+                    &nonce_hex,
+                    &session,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MeshClientOp::Sync {
+                target,
+                from_peer,
+                node_id,
+                secret_key,
+                peers,
+            } => {
+                let resp = active_mesh::client_sync(
+                    &target.to_string(),
+                    &from_peer.to_string(),
+                    &node_id,
+                    &secret_key,
+                    &peers,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MeshClientOp::Status { target, peers } => {
+                let resp = active_mesh::client_status(&target.to_string(), &peers)?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
     }
     Ok(())
 }
