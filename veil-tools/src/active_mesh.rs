@@ -626,6 +626,7 @@ struct NodeState {
     recorded_votes: BTreeMap<(u64, u64, String), ([u8; 32], String)>,
     applied_revokes: BTreeMap<(u64, u64), String>,
     pending_hooks: BTreeSet<(u64, u64)>,
+    sync_cursors: BTreeMap<String, u64>,
     revoked_sessions: BTreeSet<String>,
     qcs: Vec<(u64, QuorumCertificate)>,
     slash_events: Vec<SlashEvidence>,
@@ -643,6 +644,7 @@ impl NodeState {
             recorded_votes: BTreeMap::new(),
             applied_revokes: BTreeMap::new(),
             pending_hooks: BTreeSet::new(),
+            sync_cursors: BTreeMap::new(),
             revoked_sessions: BTreeSet::new(),
             qcs: Vec::new(),
             slash_events: Vec::new(),
@@ -1527,7 +1529,11 @@ impl MeshNode {
         }
         let mut cursor = {
             let state = self.state.lock().expect("state lock");
-            state.wal_seq
+            state
+                .sync_cursors
+                .get(&pull_req.peer_addr)
+                .copied()
+                .unwrap_or(0)
         };
 
         let mut total_applied_qcs = 0usize;
@@ -1608,6 +1614,9 @@ impl MeshNode {
                 }
                 total_applied_qcs += 1;
             }
+            state
+                .sync_cursors
+                .insert(pull_req.peer_addr.clone(), next_wal_seq);
             drop(state);
 
             cursor = next_wal_seq;
@@ -1833,9 +1842,10 @@ pub fn client_trigger(
     session: &str,
     reason: &str,
 ) -> Result<MeshWireResponse> {
-    let _peers = MeshPeersConfig::load_and_validate(peers_path)?;
+    let peers = MeshPeersConfig::load_and_validate(peers_path)?;
     let kp = load_secret_keypair(secret_key)?;
     let nonce_hex = random_nonce_hex()?;
+    let expected_target_hash_hex = sha256_hex(session.as_bytes());
     let mut alert = AlertEvent {
         alert_id: format!("alert-{node_id}-{epoch}-{seq}"),
         origin_node: node_id.to_string(),
@@ -1848,7 +1858,47 @@ pub fn client_trigger(
         signature_hex: String::new(),
     };
     alert.sign(&kp);
-    send_rpc(target, &MeshWireRequest::Alert(alert))
+    let resp = send_rpc(target, &MeshWireRequest::Alert(alert))?;
+    if let MeshWireResponse::TriggerResult {
+        ref qc,
+        ref receipts,
+    } = resp
+    {
+        if qc.cluster_id != peers.cluster_id
+            || qc.epoch != epoch
+            || qc.seq != seq
+            || qc.target_session != session
+            || qc.target_hash_hex != expected_target_hash_hex
+        {
+            bail!("TriggerResult QC metadata does not match requested trigger");
+        }
+        qc.verify(&peers).context("verify TriggerResult QC")?;
+        if receipts.is_empty() {
+            bail!("TriggerResult contains zero containment receipts");
+        }
+        let mut seen_receipt_nodes = BTreeSet::new();
+        for r in receipts {
+            if r.epoch != epoch
+                || r.seq != seq
+                || r.target_session != session
+                || r.target_hash_hex != expected_target_hash_hex
+            {
+                bail!(
+                    "TriggerResult receipt from '{}' does not match requested trigger metadata",
+                    r.node_id
+                );
+            }
+            if !seen_receipt_nodes.insert(r.node_id.clone()) {
+                bail!(
+                    "TriggerResult contains duplicate receipt from '{}'",
+                    r.node_id
+                );
+            }
+            r.verify(&peers)
+                .with_context(|| format!("verify TriggerResult receipt from '{}'", r.node_id))?;
+        }
+    }
+    Ok(resp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2750,5 +2800,205 @@ mod tests {
             }
             other => panic!("expected SyncApplied, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sync_does_not_skip_remote_revoke_when_local_wal_has_slash_entries() {
+        let fx = ThreeNodeFixture::create("sync-cursor-per-peer");
+        let _p1 = fx.start_node(0);
+        let _p2 = fx.start_node(1);
+
+        // Node-3 records a local-only slash entry at local wal_seq = 1, then goes offline.
+        {
+            let _p3 = fx.start_node(2);
+            let (r1, r2) = client_equivocate(
+                &fx.addrs[2].to_string(),
+                "node-2",
+                &fx.secret_paths[1],
+                &fx.peers_path,
+                99,
+                1,
+                "sess-slash-a",
+                "sess-slash-b",
+            )
+            .expect("equivocate on node-3");
+            assert!(matches!(r1, MeshWireResponse::Ack { ok: true, .. }));
+            assert!(matches!(r2, MeshWireResponse::Slashed(_)));
+        }
+
+        // While node-3 is offline, node-1 & node-2 commit a revocation at node-1's wal_seq = 1.
+        let trig = client_trigger(
+            &fx.addrs[0].to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            1,
+            1,
+            "sess-missed-while-slashed",
+            "peer-cursor-test",
+        )
+        .expect("trigger on node-1");
+        assert!(matches!(trig, MeshWireResponse::TriggerResult { .. }));
+
+        // Restart node-3 (replays its local WAL so local wal_seq == 1) and sync from node-1.
+        let _p3_restarted = fx.start_node(2);
+        let sync_resp = client_sync(
+            &fx.addrs[2].to_string(),
+            &fx.addrs[0].to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+        )
+        .expect("sync node-3 from node-1");
+
+        match sync_resp {
+            MeshWireResponse::SyncApplied {
+                applied_qcs,
+                current_epoch,
+                wal_len,
+                ..
+            } => {
+                assert_eq!(applied_qcs, 1, "must not skip node-1's wal_seq=1 revoke");
+                assert_eq!(current_epoch, 1);
+                assert_eq!(wal_len, 2, "local slash (seq 1) + synced revoke (seq 2)");
+            }
+            other => panic!("expected SyncApplied, got {other:?}"),
+        }
+
+        match client_status(&fx.addrs[2].to_string(), &fx.peers_path).unwrap() {
+            MeshWireResponse::Status(st) => {
+                assert!(st
+                    .revoked_sessions
+                    .contains(&"sess-missed-while-slashed".to_string()));
+                assert_eq!(st.slash_events.len(), 1);
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn client_trigger_rejects_forged_unauthenticated_response() {
+        let fx = ThreeNodeFixture::create("forged-trigger-response");
+        let peers_cfg = MeshPeersConfig::load_and_validate(&fx.peers_path).unwrap();
+        let kp1 = load_secret_keypair(&fx.secret_paths[0]).unwrap();
+        let kp2 = load_secret_keypair(&fx.secret_paths[1]).unwrap();
+        let session = "sess-forged-resp";
+        let target_hash_hex = sha256_hex(session.as_bytes());
+
+        // Helper to run a single-connection rogue TLS 1.3 server returning an arbitrary response.
+        let serve_once = |canned_resp: MeshWireResponse| -> SocketAddr {
+            let tls_cfg = build_ephemeral_tls13_server_config().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(RPC_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+                    if let Ok(conn) = rustls::ServerConnection::new(tls_cfg) {
+                        let mut tls = rustls::StreamOwned::new(conn, stream);
+                        let _ = read_frame(&mut tls);
+                        let bytes = serde_json::to_vec(&canned_resp).unwrap();
+                        let _ = write_frame(&mut tls, &bytes);
+                    }
+                }
+            });
+            addr
+        };
+
+        // Case A: forged QC with bogus signature.
+        let forged_qc = QuorumCertificate {
+            cluster_id: peers_cfg.cluster_id.clone(),
+            epoch: 1,
+            seq: 1,
+            target_session: session.to_string(),
+            target_hash_hex: target_hash_hex.clone(),
+            votes: vec![VoteMessage {
+                cluster_id: peers_cfg.cluster_id.clone(),
+                epoch: 1,
+                seq: 1,
+                target_hash_hex: target_hash_hex.clone(),
+                voter_id: "node-1".to_string(),
+                signature_hex: "00".repeat(64),
+            }],
+        };
+        let rogue_a = serve_once(MeshWireResponse::TriggerResult {
+            qc: forged_qc,
+            receipts: vec![],
+        });
+        let err_a = client_trigger(
+            &rogue_a.to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            1,
+            1,
+            session,
+            "rogue-qc-test",
+        );
+        assert!(
+            err_a.is_err(),
+            "client_trigger must reject forged QC, got {err_a:?}"
+        );
+
+        // Case B: valid 2-of-3 QC paired with a forged ContainmentReceipt signature.
+        let mut v1 = VoteMessage {
+            cluster_id: peers_cfg.cluster_id.clone(),
+            epoch: 1,
+            seq: 1,
+            target_hash_hex: target_hash_hex.clone(),
+            voter_id: "node-1".to_string(),
+            signature_hex: String::new(),
+        };
+        v1.sign(&kp1);
+        let mut v2 = VoteMessage {
+            cluster_id: peers_cfg.cluster_id.clone(),
+            epoch: 1,
+            seq: 1,
+            target_hash_hex: target_hash_hex.clone(),
+            voter_id: "node-2".to_string(),
+            signature_hex: String::new(),
+        };
+        v2.sign(&kp2);
+        let valid_qc = QuorumCertificate {
+            cluster_id: peers_cfg.cluster_id,
+            epoch: 1,
+            seq: 1,
+            target_session: session.to_string(),
+            target_hash_hex: target_hash_hex.clone(),
+            votes: vec![v1, v2],
+        };
+        let forged_receipt = ContainmentReceipt {
+            node_id: "node-1".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            epoch: 1,
+            seq: 1,
+            target_session: session.to_string(),
+            target_hash_hex,
+            ttc_ms: 1,
+            hook_executed: true,
+            wal_seq: 1,
+            wal_prev_hash_hex: "00".repeat(32),
+            wal_entry_hash_hex: "11".repeat(32),
+            signature_hex: "ff".repeat(64),
+        };
+        let rogue_b = serve_once(MeshWireResponse::TriggerResult {
+            qc: valid_qc,
+            receipts: vec![forged_receipt],
+        });
+        let err_b = client_trigger(
+            &rogue_b.to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            1,
+            1,
+            session,
+            "rogue-receipt-test",
+        );
+        assert!(
+            err_b.is_err(),
+            "client_trigger must reject forged receipt signature, got {err_b:?}"
+        );
     }
 }
