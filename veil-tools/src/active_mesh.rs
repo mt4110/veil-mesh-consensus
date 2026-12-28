@@ -1940,8 +1940,8 @@ mod tests {
         assert_eq!(tip_hashes.len(), 1);
 
         #[cfg(unix)]
-        for i in 0..3 {
-            let log = fs::read_to_string(&fx.hook_log_paths[i]).expect("read hook log");
+        for hook_log_path in &fx.hook_log_paths {
+            let log = fs::read_to_string(hook_log_path).expect("read hook log");
             assert!(log.contains("sess-compromised-001"));
         }
     }
