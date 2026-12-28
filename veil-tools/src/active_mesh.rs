@@ -28,8 +28,15 @@ use veil_common::bft::{
 pub const MESH_PEERS_SCHEMA: &str = "veil-mesh-peers-v1";
 pub const MESH_PEERS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 256 * 1024;
-pub const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+pub const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PEER_RPC_TIMEOUT: Duration = Duration::from_millis(1200);
 pub const HOOK_TIMEOUT: Duration = Duration::from_secs(2);
+const POST_QUORUM_GRACE: Duration = Duration::from_millis(150);
+const VOTE_COLLECTION_BUDGET: Duration = Duration::from_millis(1500);
+const REVOKE_BROADCAST_BUDGET: Duration = Duration::from_millis(1000);
+const SYNC_MAX_ENTRIES_PER_PAGE: usize = 16;
+const SYNC_MAX_PAGE_BYTES: usize = MAX_FRAME_BYTES / 2;
+const MAX_SYNC_PAGES: usize = 1024;
 const MAX_SEEN_NONCES: usize = 4096;
 
 const DOMAIN_ALERT: &[u8] = b"VEIL_MESH_ALERT_V1\n";
@@ -533,6 +540,8 @@ pub enum MeshWireResponse {
         entries: Vec<WalEntry>,
         qcs: Vec<QuorumCertificate>,
         receipts: Vec<ContainmentReceipt>,
+        has_more: bool,
+        next_wal_seq: u64,
     },
     SyncApplied {
         applied_qcs: usize,
@@ -602,6 +611,12 @@ pub fn load_secret_keypair(path: &Path) -> Result<Ed25519KeyPair> {
     Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| anyhow!("invalid Ed25519 PKCS#8 secret key"))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RevokeWalDetails {
+    qc: QuorumCertificate,
+    hook_executed: bool,
+}
+
 struct NodeState {
     current_epoch: u64,
     wal_seq: u64,
@@ -609,9 +624,10 @@ struct NodeState {
     wal_entries: Vec<WalEntry>,
     seen_nonces: Vec<[u8; 16]>,
     recorded_votes: BTreeMap<(u64, u64, String), ([u8; 32], String)>,
-    applied_revokes: BTreeSet<(u64, u64)>,
+    applied_revokes: BTreeMap<(u64, u64), String>,
+    pending_hooks: BTreeSet<(u64, u64)>,
     revoked_sessions: BTreeSet<String>,
-    qcs: Vec<QuorumCertificate>,
+    qcs: Vec<(u64, QuorumCertificate)>,
     slash_events: Vec<SlashEvidence>,
     receipts: Vec<ContainmentReceipt>,
 }
@@ -625,7 +641,8 @@ impl NodeState {
             wal_entries: Vec::new(),
             seen_nonces: Vec::new(),
             recorded_votes: BTreeMap::new(),
-            applied_revokes: BTreeSet::new(),
+            applied_revokes: BTreeMap::new(),
+            pending_hooks: BTreeSet::new(),
             revoked_sessions: BTreeSet::new(),
             qcs: Vec::new(),
             slash_events: Vec::new(),
@@ -646,8 +663,10 @@ pub struct MeshNode {
     keypair: Ed25519KeyPair,
     peers: MeshPeersConfig,
     wal_path: PathBuf,
+    vote_journal_path: PathBuf,
     revoke_hook: Option<PathBuf>,
     tls_client_cfg: Arc<rustls::ClientConfig>,
+    fanout_rt: tokio::runtime::Runtime,
     state: Mutex<NodeState>,
 }
 
@@ -672,25 +691,84 @@ impl MeshNode {
         fs::create_dir_all(state_dir)
             .with_context(|| format!("create state dir {}", state_dir.display()))?;
         let wal_path = state_dir.join("worm-wal.jsonl");
+        let vote_journal_path = state_dir.join("vote-journal.jsonl");
 
         let mut state = NodeState::new();
         if wal_path.exists() {
-            Self::replay_wal(&wal_path, &peers, &mut state)?;
+            Self::replay_wal(&wal_path, &peers, revoke_hook.is_some(), &mut state)?;
+        }
+        if vote_journal_path.exists() {
+            Self::replay_vote_journal(&vote_journal_path, &peers, &mut state)?;
         }
 
         let tls_client_cfg = build_tls13_client_config()?;
+        let fanout_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .context("build mesh fanout tokio runtime")?;
         Ok(Self {
             node_id,
             keypair,
             peers,
             wal_path,
+            vote_journal_path,
             revoke_hook,
             tls_client_cfg,
+            fanout_rt,
             state: Mutex::new(state),
         })
     }
 
-    fn replay_wal(wal_path: &Path, peers: &MeshPeersConfig, state: &mut NodeState) -> Result<()> {
+    fn replay_vote_journal(
+        journal_path: &Path,
+        peers: &MeshPeersConfig,
+        state: &mut NodeState,
+    ) -> Result<()> {
+        let file = fs::File::open(journal_path)
+            .with_context(|| format!("open vote journal {}", journal_path.display()))?;
+        let reader = BufReader::new(file);
+        for (idx, line_res) in reader.lines().enumerate() {
+            let line = line_res.with_context(|| format!("read vote journal line {}", idx + 1))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let vote: VoteMessage = serde_json::from_str(&line)
+                .with_context(|| format!("parse vote journal entry at line {}", idx + 1))?;
+            vote.verify(peers)
+                .with_context(|| format!("verify vote journal entry at line {}", idx + 1))?;
+            let target_hash = decode_hex_fixed::<32>(&vote.target_hash_hex)?;
+            let key = (vote.epoch, vote.seq, vote.voter_id.clone());
+            state
+                .recorded_votes
+                .insert(key, (target_hash, vote.signature_hex));
+        }
+        Ok(())
+    }
+
+    fn append_vote_journal(&self, vote: &VoteMessage) -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&self.vote_journal_path)
+            .with_context(|| format!("open vote journal {}", self.vote_journal_path.display()))?;
+        let line = serde_json::to_string(vote)?;
+        writeln!(f, "{line}")?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    fn replay_wal(
+        wal_path: &Path,
+        peers: &MeshPeersConfig,
+        has_hook: bool,
+        state: &mut NodeState,
+    ) -> Result<()> {
         let file = fs::File::open(wal_path)
             .with_context(|| format!("open WORM WAL {}", wal_path.display()))?;
         let reader = BufReader::new(file);
@@ -721,13 +799,28 @@ impl MeshNode {
 
             match entry.kind.as_str() {
                 "revoke" => {
-                    let qc: QuorumCertificate = serde_json::from_str(&entry.details_json)
-                        .with_context(|| format!("parse QC in WAL seq {}", entry.wal_seq))?;
+                    let (qc, hook_executed) = if let Ok(details) =
+                        serde_json::from_str::<RevokeWalDetails>(&entry.details_json)
+                    {
+                        (details.qc, details.hook_executed)
+                    } else {
+                        let qc: QuorumCertificate = serde_json::from_str(&entry.details_json)
+                            .with_context(|| format!("parse QC in WAL seq {}", entry.wal_seq))?;
+                        (qc, false)
+                    };
                     qc.verify(peers)?;
                     state.current_epoch = state.current_epoch.max(qc.epoch);
-                    state.applied_revokes.insert((qc.epoch, qc.seq));
+                    state
+                        .applied_revokes
+                        .insert((qc.epoch, qc.seq), qc.target_hash_hex.clone());
+                    if has_hook && !hook_executed {
+                        state.pending_hooks.insert((qc.epoch, qc.seq));
+                    }
                     state.revoked_sessions.insert(qc.target_session.clone());
-                    state.qcs.push(qc);
+                    state.qcs.push((entry.wal_seq, qc));
+                }
+                "hook_completed" => {
+                    state.pending_hooks.remove(&(entry.epoch, entry.seq));
                 }
                 "slash" => {
                     let ev: SlashEvidence = serde_json::from_str(&entry.details_json)
@@ -862,7 +955,81 @@ impl MeshNode {
                 state.current_epoch
             );
         }
-        if state.applied_revokes.contains(&(qc.epoch, qc.seq)) {
+        if let Some(existing_target_hash) = state.applied_revokes.get(&(qc.epoch, qc.seq)).cloned()
+        {
+            if state.pending_hooks.contains(&(qc.epoch, qc.seq))
+                && self.revoke_hook.is_some()
+                && existing_target_hash == qc.target_hash_hex
+            {
+                let hook_executed = self.run_revoke_hook(&qc.target_session, qc.epoch);
+                let (wal_seq, wal_prev_hash_hex, wal_entry_hash_hex) = if hook_executed {
+                    state.pending_hooks.remove(&(qc.epoch, qc.seq));
+                    let wal_entry = self.append_wal_locked(
+                        state,
+                        "hook_completed",
+                        qc.epoch,
+                        qc.seq,
+                        &qc.target_session,
+                        valid_votes,
+                        serde_json::json!({
+                            "target_hash_hex": qc.target_hash_hex,
+                            "hook_executed": true,
+                        })
+                        .to_string(),
+                    )?;
+                    (
+                        wal_entry.wal_seq,
+                        wal_entry.prev_hash_hex,
+                        wal_entry.entry_hash_hex,
+                    )
+                } else {
+                    let existing_receipt = state
+                        .receipts
+                        .iter()
+                        .rev()
+                        .find(|r| r.epoch == qc.epoch && r.seq == qc.seq);
+                    match existing_receipt {
+                        Some(r) => (
+                            r.wal_seq,
+                            r.wal_prev_hash_hex.clone(),
+                            r.wal_entry_hash_hex.clone(),
+                        ),
+                        None => (
+                            state.wal_seq,
+                            encode_hex(&state.wal_tip),
+                            encode_hex(&state.wal_tip),
+                        ),
+                    }
+                };
+
+                let ttc_ms = started.elapsed().as_millis() as u64;
+                let mut receipt = ContainmentReceipt {
+                    node_id: self.node_id.clone(),
+                    os: std::env::consts::OS.to_string(),
+                    arch: std::env::consts::ARCH.to_string(),
+                    epoch: qc.epoch,
+                    seq: qc.seq,
+                    target_session: qc.target_session,
+                    target_hash_hex: qc.target_hash_hex,
+                    ttc_ms,
+                    hook_executed,
+                    wal_seq,
+                    wal_prev_hash_hex,
+                    wal_entry_hash_hex,
+                    signature_hex: String::new(),
+                };
+                receipt.sign(&self.keypair);
+                if let Some(slot) = state
+                    .receipts
+                    .iter_mut()
+                    .find(|r| r.epoch == qc.epoch && r.seq == qc.seq)
+                {
+                    *slot = receipt.clone();
+                } else {
+                    state.receipts.push(receipt.clone());
+                }
+                return Ok(receipt);
+            }
             bail!(
                 "QC for (epoch={}, seq={}) already applied",
                 qc.epoch,
@@ -871,7 +1038,10 @@ impl MeshNode {
         }
 
         let hook_executed = self.run_revoke_hook(&qc.target_session, qc.epoch);
-        let details_json = serde_json::to_string(&qc)?;
+        let details_json = serde_json::to_string(&RevokeWalDetails {
+            qc: qc.clone(),
+            hook_executed,
+        })?;
         let wal_entry = self.append_wal_locked(
             state,
             "revoke",
@@ -883,9 +1053,14 @@ impl MeshNode {
         )?;
 
         state.current_epoch = state.current_epoch.max(qc.epoch);
-        state.applied_revokes.insert((qc.epoch, qc.seq));
+        state
+            .applied_revokes
+            .insert((qc.epoch, qc.seq), qc.target_hash_hex.clone());
+        if self.revoke_hook.is_some() && !hook_executed {
+            state.pending_hooks.insert((qc.epoch, qc.seq));
+        }
         state.revoked_sessions.insert(qc.target_session.clone());
-        state.qcs.push(qc.clone());
+        state.qcs.push((wal_entry.wal_seq, qc.clone()));
 
         let ttc_ms = started.elapsed().as_millis() as u64;
         let mut receipt = ContainmentReceipt {
@@ -953,18 +1128,49 @@ impl MeshNode {
                 };
             }
             let key = (alert.epoch, alert.seq, self.node_id.clone());
-            let existing = state.recorded_votes.get(&key).map(|(h, _)| *h);
-            if check_vote_equivocation(existing, target_hash_bytes) == VoteCheck::Equivocation {
+            let existing = state.recorded_votes.get(&key).cloned();
+            let existing_hash = existing.as_ref().map(|(h, _)| *h);
+            match check_vote_equivocation(existing_hash, target_hash_bytes) {
+                VoteCheck::Equivocation => {
+                    return MeshWireResponse::Rejected {
+                        reason: "local equivocation prevented".to_string(),
+                    };
+                }
+                VoteCheck::DuplicateIdempotent => {
+                    state.record_nonce(nonce);
+                    let (_, sig_hex) = existing.expect("existing vote present");
+                    VoteMessage {
+                        cluster_id: self.peers.cluster_id.clone(),
+                        epoch: alert.epoch,
+                        seq: alert.seq,
+                        target_hash_hex: target_hash_hex.clone(),
+                        voter_id: self.node_id.clone(),
+                        signature_hex: sig_hex,
+                    }
+                }
+                VoteCheck::Accepted => {
+                    let vote = self.sign_local_vote(alert.epoch, alert.seq, &target_hash_hex);
+                    if let Err(e) = self.append_vote_journal(&vote) {
+                        return MeshWireResponse::Rejected {
+                            reason: format!("persist local vote failed: {e}"),
+                        };
+                    }
+                    state.record_nonce(nonce);
+                    state
+                        .recorded_votes
+                        .insert(key, (target_hash_bytes, vote.signature_hex.clone()));
+                    vote
+                }
+            }
+        };
+
+        let required = match self.peers.quorum_size() {
+            Ok(q) => q,
+            Err(e) => {
                 return MeshWireResponse::Rejected {
-                    reason: "local equivocation prevented".to_string(),
+                    reason: e.to_string(),
                 };
             }
-            state.record_nonce(nonce);
-            let vote = self.sign_local_vote(alert.epoch, alert.seq, &target_hash_hex);
-            state
-                .recorded_votes
-                .insert(key, (target_hash_bytes, vote.signature_hex.clone()));
-            vote
         };
 
         let other_peers: Vec<MeshPeerEntry> = self
@@ -975,46 +1181,55 @@ impl MeshNode {
             .cloned()
             .collect();
 
-        // Collect votes in parallel so a partitioned peer never blocks the quorum.
-        let mut handles = Vec::with_capacity(other_peers.len());
-        for peer in &other_peers {
-            let addr_str = peer.addr.clone();
-            let alert_clone = alert.clone();
-            let client_cfg = Arc::clone(&self.tls_client_cfg);
-            handles.push(thread::spawn(move || {
-                send_rpc_with_config(
-                    &addr_str,
-                    &MeshWireRequest::VoteRequest(alert_clone),
-                    client_cfg,
-                )
-            }));
-        }
-
+        // Collect votes via bounded Tokio JoinSet; break once quorum + brief grace completes
+        // so a silent-drop / blackholed peer never stalls the trigger RPC.
         let mut votes = vec![local_vote];
         let mut seen_voters = BTreeSet::new();
         seen_voters.insert(self.node_id.clone());
 
-        for handle in handles {
-            if let Ok(Ok(MeshWireResponse::Vote(v))) = handle.join() {
-                if v.epoch == alert.epoch
-                    && v.seq == alert.seq
-                    && v.target_hash_hex == target_hash_hex
-                    && v.verify(&self.peers).is_ok()
-                    && seen_voters.insert(v.voter_id.clone())
-                {
-                    votes.push(v);
+        self.fanout_rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for peer in &other_peers {
+                let addr_str = peer.addr.clone();
+                let alert_clone = alert.clone();
+                let client_cfg = Arc::clone(&self.tls_client_cfg);
+                set.spawn_blocking(move || {
+                    send_rpc_with_timeout(
+                        &addr_str,
+                        &MeshWireRequest::VoteRequest(alert_clone),
+                        client_cfg,
+                        PEER_RPC_TIMEOUT,
+                    )
+                });
+            }
+
+            let mut deadline = tokio::time::Instant::now() + VOTE_COLLECTION_BUDGET;
+            while !set.is_empty() {
+                match tokio::time::timeout_at(deadline, set.join_next()).await {
+                    Ok(Some(Ok(Ok(MeshWireResponse::Vote(v))))) => {
+                        if v.epoch == alert.epoch
+                            && v.seq == alert.seq
+                            && v.target_hash_hex == target_hash_hex
+                            && v.verify(&self.peers).is_ok()
+                            && seen_voters.insert(v.voter_id.clone())
+                        {
+                            votes.push(v);
+                            if votes.len() >= required {
+                                let grace_deadline =
+                                    tokio::time::Instant::now() + POST_QUORUM_GRACE;
+                                if grace_deadline < deadline {
+                                    deadline = grace_deadline;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
                 }
             }
-        }
+            set.abort_all();
+        });
 
-        let required = match self.peers.quorum_size() {
-            Ok(q) => q,
-            Err(e) => {
-                return MeshWireResponse::Rejected {
-                    reason: e.to_string(),
-                };
-            }
-        };
         if votes.len() < required {
             return MeshWireResponse::Rejected {
                 reason: format!(
@@ -1046,25 +1261,39 @@ impl MeshNode {
             }
         };
 
-        // Broadcast RevokeCommand in parallel to all other peers.
-        let mut revoke_handles = Vec::with_capacity(other_peers.len());
-        for peer in &other_peers {
-            let addr_str = peer.addr.clone();
-            let cmd = RevokeCommand { qc: qc.clone() };
-            let client_cfg = Arc::clone(&self.tls_client_cfg);
-            revoke_handles.push(thread::spawn(move || {
-                send_rpc_with_config(&addr_str, &MeshWireRequest::Revoke(cmd), client_cfg)
-            }));
-        }
-
+        // Broadcast RevokeCommand in a bounded JoinSet so a silent-drop peer never
+        // causes the caller's trigger RPC to time out.
         let mut receipts = vec![local_receipt];
-        for handle in revoke_handles {
-            if let Ok(Ok(MeshWireResponse::Receipt(r))) = handle.join() {
-                if r.verify(&self.peers).is_ok() {
-                    receipts.push(r);
+        self.fanout_rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for peer in &other_peers {
+                let addr_str = peer.addr.clone();
+                let cmd = RevokeCommand { qc: qc.clone() };
+                let client_cfg = Arc::clone(&self.tls_client_cfg);
+                set.spawn_blocking(move || {
+                    send_rpc_with_timeout(
+                        &addr_str,
+                        &MeshWireRequest::Revoke(cmd),
+                        client_cfg,
+                        PEER_RPC_TIMEOUT,
+                    )
+                });
+            }
+
+            let deadline = tokio::time::Instant::now() + REVOKE_BROADCAST_BUDGET;
+            while !set.is_empty() {
+                match tokio::time::timeout_at(deadline, set.join_next()).await {
+                    Ok(Some(Ok(Ok(MeshWireResponse::Receipt(r))))) => {
+                        if r.verify(&self.peers).is_ok() {
+                            receipts.push(r);
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
                 }
             }
-        }
+            set.abort_all();
+        });
 
         MeshWireResponse::TriggerResult { qc, receipts }
     }
@@ -1101,18 +1330,38 @@ impl MeshNode {
             };
         }
         let key = (alert.epoch, alert.seq, self.node_id.clone());
-        let existing = state.recorded_votes.get(&key).map(|(h, _)| *h);
-        if check_vote_equivocation(existing, target_hash_bytes) == VoteCheck::Equivocation {
-            return MeshWireResponse::Rejected {
+        let existing = state.recorded_votes.get(&key).cloned();
+        let existing_hash = existing.as_ref().map(|(h, _)| *h);
+        match check_vote_equivocation(existing_hash, target_hash_bytes) {
+            VoteCheck::Equivocation => MeshWireResponse::Rejected {
                 reason: "equivocation refused".to_string(),
-            };
+            },
+            VoteCheck::DuplicateIdempotent => {
+                state.record_nonce(nonce);
+                let (_, sig_hex) = existing.expect("existing vote present");
+                MeshWireResponse::Vote(VoteMessage {
+                    cluster_id: self.peers.cluster_id.clone(),
+                    epoch: alert.epoch,
+                    seq: alert.seq,
+                    target_hash_hex,
+                    voter_id: self.node_id.clone(),
+                    signature_hex: sig_hex,
+                })
+            }
+            VoteCheck::Accepted => {
+                let vote = self.sign_local_vote(alert.epoch, alert.seq, &target_hash_hex);
+                if let Err(e) = self.append_vote_journal(&vote) {
+                    return MeshWireResponse::Rejected {
+                        reason: format!("persist local vote failed: {e}"),
+                    };
+                }
+                state.record_nonce(nonce);
+                state
+                    .recorded_votes
+                    .insert(key, (target_hash_bytes, vote.signature_hex.clone()));
+                MeshWireResponse::Vote(vote)
+            }
         }
-        state.record_nonce(nonce);
-        let vote = self.sign_local_vote(alert.epoch, alert.seq, &target_hash_hex);
-        state
-            .recorded_votes
-            .insert(key, (target_hash_bytes, vote.signature_hex.clone()));
-        MeshWireResponse::Vote(vote)
     }
 
     fn handle_submit_vote(&self, vote: VoteMessage) -> MeshWireResponse {
@@ -1200,16 +1449,73 @@ impl MeshNode {
 
     fn handle_sync_request(&self, from_wal_seq: u64) -> MeshWireResponse {
         let state = self.state.lock().expect("state lock");
-        let entries: Vec<WalEntry> = state
+        let remaining: Vec<&WalEntry> = state
             .wal_entries
             .iter()
             .filter(|e| e.wal_seq > from_wal_seq)
-            .cloned()
             .collect();
+
+        let mut page_entries: Vec<WalEntry> = Vec::new();
+        let mut page_qcs: Vec<QuorumCertificate> = Vec::new();
+        let mut page_receipts: Vec<ContainmentReceipt> = Vec::new();
+        let mut has_more = false;
+
+        for (idx, entry) in remaining.iter().enumerate() {
+            if page_entries.len() >= SYNC_MAX_ENTRIES_PER_PAGE {
+                has_more = true;
+                break;
+            }
+            let matching_qcs: Vec<QuorumCertificate> = state
+                .qcs
+                .iter()
+                .filter(|(ws, _)| *ws == entry.wal_seq)
+                .map(|(_, qc)| qc.clone())
+                .collect();
+            let matching_receipts: Vec<ContainmentReceipt> = state
+                .receipts
+                .iter()
+                .filter(|r| r.wal_seq == entry.wal_seq)
+                .cloned()
+                .collect();
+
+            let mut cand_entries = page_entries.clone();
+            cand_entries.push((*entry).clone());
+            let mut cand_qcs = page_qcs.clone();
+            cand_qcs.extend(matching_qcs.iter().cloned());
+            let mut cand_receipts = page_receipts.clone();
+            cand_receipts.extend(matching_receipts.iter().cloned());
+
+            let cand_resp = MeshWireResponse::SyncPayload {
+                entries: cand_entries,
+                qcs: cand_qcs,
+                receipts: cand_receipts,
+                has_more: idx + 1 < remaining.len(),
+                next_wal_seq: entry.wal_seq,
+            };
+            let encoded_len = serde_json::to_vec(&cand_resp)
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX);
+            if !page_entries.is_empty() && encoded_len > SYNC_MAX_PAGE_BYTES {
+                has_more = true;
+                break;
+            }
+
+            page_entries.push((*entry).clone());
+            page_qcs.extend(matching_qcs);
+            page_receipts.extend(matching_receipts);
+        }
+
+        let next_wal_seq = page_entries
+            .last()
+            .map(|e| e.wal_seq)
+            .unwrap_or(from_wal_seq);
+
         MeshWireResponse::SyncPayload {
-            entries,
-            qcs: state.qcs.clone(),
-            receipts: state.receipts.clone(),
+            entries: page_entries,
+            qcs: page_qcs,
+            receipts: page_receipts,
+            has_more,
+            next_wal_seq,
         }
     }
 
@@ -1219,62 +1525,100 @@ impl MeshNode {
                 reason: format!("pull sync auth failed: {e}"),
             };
         }
-        let local_wal_seq = {
+        let mut cursor = {
             let state = self.state.lock().expect("state lock");
             state.wal_seq
         };
 
-        let remote_resp = match send_rpc_with_config(
-            &pull_req.peer_addr,
-            &MeshWireRequest::SyncRequest {
-                from_wal_seq: local_wal_seq,
-            },
-            Arc::clone(&self.tls_client_cfg),
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                return MeshWireResponse::Rejected {
-                    reason: format!("sync RPC to '{}' failed: {e}", pull_req.peer_addr),
-                };
-            }
-        };
+        let mut total_applied_qcs = 0usize;
+        let mut prev_remote_link: Option<(u64, [u8; 32])> = None;
 
-        let (entries, qcs) = match remote_resp {
-            MeshWireResponse::SyncPayload { entries, qcs, .. } => (entries, qcs),
-            MeshWireResponse::Rejected { reason } => return MeshWireResponse::Rejected { reason },
-            _ => {
-                return MeshWireResponse::Rejected {
-                    reason: "unexpected response to SyncRequest".to_string(),
-                };
-            }
-        };
-
-        // Verify hash-chain linkage across the returned remote WAL entries.
-        if let Err(e) = verify_remote_wal_entries(&entries) {
-            return MeshWireResponse::Rejected {
-                reason: format!("remote WAL chain verification failed: {e}"),
+        for _page in 0..MAX_SYNC_PAGES {
+            let remote_resp = match send_rpc_with_timeout(
+                &pull_req.peer_addr,
+                &MeshWireRequest::SyncRequest {
+                    from_wal_seq: cursor,
+                },
+                Arc::clone(&self.tls_client_cfg),
+                RPC_TIMEOUT,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    return MeshWireResponse::Rejected {
+                        reason: format!("sync RPC to '{}' failed: {e}", pull_req.peer_addr),
+                    };
+                }
             };
-        }
 
-        let mut state = self.state.lock().expect("state lock");
-        let mut applied_qcs = 0usize;
-        let mut sorted_qcs = qcs;
-        sorted_qcs.sort_by_key(|q| (q.epoch, q.seq));
+            let (entries, qcs, has_more, next_wal_seq) = match remote_resp {
+                MeshWireResponse::SyncPayload {
+                    entries,
+                    qcs,
+                    has_more,
+                    next_wal_seq,
+                    ..
+                } => (entries, qcs, has_more, next_wal_seq),
+                MeshWireResponse::Rejected { reason } => {
+                    return MeshWireResponse::Rejected { reason };
+                }
+                _ => {
+                    return MeshWireResponse::Rejected {
+                        reason: "unexpected response to SyncRequest".to_string(),
+                    };
+                }
+            };
 
-        for qc in sorted_qcs {
-            if state.applied_revokes.contains(&(qc.epoch, qc.seq)) {
-                continue;
-            }
-            if let Err(e) = self.apply_verified_qc_locked(&mut state, qc, false) {
+            if has_more && next_wal_seq <= cursor {
                 return MeshWireResponse::Rejected {
-                    reason: format!("failed applying synced QC: {e}"),
+                    reason: format!(
+                        "sync pagination stalled: next_wal_seq {} <= cursor {}",
+                        next_wal_seq, cursor
+                    ),
                 };
             }
-            applied_qcs += 1;
+
+            // Verify hash-chain linkage across the returned remote WAL entries (and across page boundary).
+            match verify_remote_wal_entries(&entries, prev_remote_link) {
+                Ok(new_link) => {
+                    if new_link.is_some() {
+                        prev_remote_link = new_link;
+                    }
+                }
+                Err(e) => {
+                    return MeshWireResponse::Rejected {
+                        reason: format!("remote WAL chain verification failed: {e}"),
+                    };
+                }
+            }
+
+            let mut state = self.state.lock().expect("state lock");
+            let mut sorted_qcs = qcs;
+            sorted_qcs.sort_by_key(|q| (q.epoch, q.seq));
+
+            for qc in sorted_qcs {
+                if state.applied_revokes.contains_key(&(qc.epoch, qc.seq))
+                    && !state.pending_hooks.contains(&(qc.epoch, qc.seq))
+                {
+                    continue;
+                }
+                if let Err(e) = self.apply_verified_qc_locked(&mut state, qc, false) {
+                    return MeshWireResponse::Rejected {
+                        reason: format!("failed applying synced QC: {e}"),
+                    };
+                }
+                total_applied_qcs += 1;
+            }
+            drop(state);
+
+            cursor = next_wal_seq;
+            if !has_more {
+                break;
+            }
         }
 
+        let state = self.state.lock().expect("state lock");
         MeshWireResponse::SyncApplied {
-            applied_qcs,
+            applied_qcs: total_applied_qcs,
             current_epoch: state.current_epoch,
             wal_len: state.wal_entries.len(),
             wal_tip_hash_hex: encode_hex(&state.wal_tip),
@@ -1297,9 +1641,11 @@ impl MeshNode {
     }
 }
 
-fn verify_remote_wal_entries(entries: &[WalEntry]) -> Result<()> {
-    let mut prev_seq: Option<u64> = None;
-    let mut prev_tip: Option<[u8; 32]> = None;
+fn verify_remote_wal_entries(
+    entries: &[WalEntry],
+    initial_link: Option<(u64, [u8; 32])>,
+) -> Result<Option<(u64, [u8; 32])>> {
+    let mut prev = initial_link;
 
     for entry in entries {
         let expected_hash = entry.compute_entry_hash_hex();
@@ -1311,15 +1657,14 @@ fn verify_remote_wal_entries(entries: &[WalEntry]) -> Result<()> {
         }
         let rec_prev = decode_hex_fixed::<32>(&entry.prev_hash_hex)?;
         let rec_hash = decode_hex_fixed::<32>(&entry.entry_hash_hex)?;
-        if let (Some(ps), Some(pt)) = (prev_seq, prev_tip) {
+        if let Some((ps, pt)) = prev {
             if !verify_wal_link(pt, rec_prev, ps, entry.wal_seq) {
                 bail!("remote WAL link broken at wal_seq {}", entry.wal_seq);
             }
         }
-        prev_seq = Some(entry.wal_seq);
-        prev_tip = Some(rec_hash);
+        prev = Some((entry.wal_seq, rec_hash));
     }
-    Ok(())
+    Ok(prev)
 }
 
 pub struct RunningMeshPeer {
@@ -1447,21 +1792,22 @@ pub fn run_mesh_peer_blocking(
 
 pub fn send_rpc(target: &str, req: &MeshWireRequest) -> Result<MeshWireResponse> {
     let client_cfg = build_tls13_client_config()?;
-    send_rpc_with_config(target, req, client_cfg)
+    send_rpc_with_timeout(target, req, client_cfg, RPC_TIMEOUT)
 }
 
-fn send_rpc_with_config(
+fn send_rpc_with_timeout(
     target: &str,
     req: &MeshWireRequest,
     client_cfg: Arc<rustls::ClientConfig>,
+    timeout: Duration,
 ) -> Result<MeshWireResponse> {
     let addr: SocketAddr = target
         .parse()
         .with_context(|| format!("parse target SocketAddr '{target}'"))?;
-    let stream = TcpStream::connect_timeout(&addr, RPC_TIMEOUT)
+    let stream = TcpStream::connect_timeout(&addr, timeout)
         .with_context(|| format!("connect TCP to {addr}"))?;
-    stream.set_read_timeout(Some(RPC_TIMEOUT))?;
-    stream.set_write_timeout(Some(RPC_TIMEOUT))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
 
     let server_name = ServerName::try_from("veil-mesh.internal".to_string())
         .map_err(|_| anyhow!("invalid TLS SNI"))?;
@@ -2105,5 +2451,304 @@ mod tests {
             matches!(replay_resp, MeshWireResponse::Rejected { .. }),
             "old epoch replay must be rejected, got {replay_resp:?}"
         );
+    }
+
+    #[test]
+    fn restarted_peer_refuses_conflicting_vote_after_vote_journal_reload() {
+        let fx = ThreeNodeFixture::create("vote-journal-reload");
+        let kp1 = load_secret_keypair(&fx.secret_paths[0]).expect("load kp1");
+
+        // Start node-2, have it vote for sess-original at (epoch=1, seq=1), then shut it down
+        // before any QC is committed.
+        {
+            let _p2 = fx.start_node(1);
+            let mut alert_a = AlertEvent {
+                alert_id: "alert-a".to_string(),
+                origin_node: "node-1".to_string(),
+                epoch: 1,
+                seq: 1,
+                nonce_hex: "11111111111111111111111111111111".to_string(),
+                target_session: "sess-original".to_string(),
+                reason: "test".to_string(),
+                issued_at_ms: now_unix_ms(),
+                signature_hex: String::new(),
+            };
+            alert_a.sign(&kp1);
+
+            let resp = send_rpc(
+                &fx.addrs[1].to_string(),
+                &MeshWireRequest::VoteRequest(alert_a),
+            )
+            .expect("vote request A");
+            assert!(
+                matches!(resp, MeshWireResponse::Vote(_)),
+                "expected Vote, got {resp:?}"
+            );
+        }
+
+        // Restart node-2 from the same state_dir and send a conflicting VoteRequest for (1, 1).
+        let _p2_restarted = fx.start_node(1);
+        let mut alert_b = AlertEvent {
+            alert_id: "alert-b".to_string(),
+            origin_node: "node-1".to_string(),
+            epoch: 1,
+            seq: 1,
+            nonce_hex: "22222222222222222222222222222222".to_string(),
+            target_session: "sess-conflicting".to_string(),
+            reason: "test".to_string(),
+            issued_at_ms: now_unix_ms(),
+            signature_hex: String::new(),
+        };
+        alert_b.sign(&kp1);
+
+        let resp_b = send_rpc(
+            &fx.addrs[1].to_string(),
+            &MeshWireRequest::VoteRequest(alert_b),
+        )
+        .expect("vote request B");
+        assert!(
+            matches!(resp_b, MeshWireResponse::Rejected { .. }),
+            "restarted peer must refuse conflicting vote for same (epoch, seq), got {resp_b:?}"
+        );
+    }
+
+    #[test]
+    fn silent_drop_peer_does_not_block_quorum_trigger() {
+        let fx = ThreeNodeFixture::create("silent-drop");
+        let _p1 = fx.start_node(0);
+        let _p2 = fx.start_node(1);
+
+        // Simulate a blackholed / silent-drop peer-3 that accepts TCP and never replies.
+        let blackhole = TcpListener::bind(fx.addrs[2]).expect("bind blackhole");
+        blackhole.set_nonblocking(true).expect("nonblocking");
+        let stop_bh = Arc::new(AtomicBool::new(false));
+        let stop_bh_clone = Arc::clone(&stop_bh);
+        let bh_handle = thread::spawn(move || {
+            let mut held_streams = Vec::new();
+            while !stop_bh_clone.load(Ordering::Relaxed) {
+                match blackhole.accept() {
+                    Ok((s, _)) => held_streams.push(s),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held_streams);
+        });
+
+        let started = Instant::now();
+        let resp = client_trigger(
+            &fx.addrs[0].to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            1,
+            1,
+            "sess-silent-drop-test",
+            "blackhole-resilience",
+        )
+        .expect("trigger RPC with silent-drop peer");
+        let elapsed = started.elapsed();
+
+        stop_bh.store(true, Ordering::Relaxed);
+        let _ = bh_handle.join();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trigger took {:?}, expected < 2s despite silent-drop peer",
+            elapsed
+        );
+        match resp {
+            MeshWireResponse::TriggerResult { qc, receipts } => {
+                assert_eq!(qc.votes.len(), 2);
+                assert_eq!(receipts.len(), 2);
+            }
+            other => panic!("expected TriggerResult, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_containment_hook_is_retried_until_success() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = ThreeNodeFixture::create("hook-retry");
+        let flag_path = fx.dir.join("allow-hook.flag");
+        let retry_log = fx.dir.join("retry-hook.log");
+        let flaky_hook = fx.dir.join("flaky-hook.sh");
+        let script = format!(
+            "#!/bin/sh\nif [ ! -f \"{}\" ]; then exit 1; fi\necho \"$VEIL_REVOKED_SESSION\" >> \"{}\"\n",
+            flag_path.display(),
+            retry_log.display()
+        );
+        fs::write(&flaky_hook, script).expect("write flaky hook");
+        fs::set_permissions(&flaky_hook, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let node1 = Arc::new(
+            MeshNode::open(
+                "node-1".to_string(),
+                &fx.secret_paths[0],
+                &fx.peers_path,
+                &fx.state_dirs[0],
+                Some(flaky_hook),
+            )
+            .expect("open node-1"),
+        );
+        let _p1 = RunningMeshPeer::start(node1, fx.addrs[0]).expect("start node-1");
+
+        // Build a valid 2-of-3 QuorumCertificate signed by node-1 and node-2.
+        let peers_cfg = MeshPeersConfig::load_and_validate(&fx.peers_path).unwrap();
+        let kp1 = load_secret_keypair(&fx.secret_paths[0]).unwrap();
+        let kp2 = load_secret_keypair(&fx.secret_paths[1]).unwrap();
+        let session = "sess-retry-hook-001";
+        let target_hash_hex = sha256_hex(session.as_bytes());
+        let mut v1 = VoteMessage {
+            cluster_id: peers_cfg.cluster_id.clone(),
+            epoch: 1,
+            seq: 1,
+            target_hash_hex: target_hash_hex.clone(),
+            voter_id: "node-1".to_string(),
+            signature_hex: String::new(),
+        };
+        v1.sign(&kp1);
+        let mut v2 = VoteMessage {
+            cluster_id: peers_cfg.cluster_id.clone(),
+            epoch: 1,
+            seq: 1,
+            target_hash_hex: target_hash_hex.clone(),
+            voter_id: "node-2".to_string(),
+            signature_hex: String::new(),
+        };
+        v2.sign(&kp2);
+        let cmd = RevokeCommand {
+            qc: QuorumCertificate {
+                cluster_id: peers_cfg.cluster_id,
+                epoch: 1,
+                seq: 1,
+                target_session: session.to_string(),
+                target_hash_hex,
+                votes: vec![v1, v2],
+            },
+        };
+
+        // Attempt 1: hook fails (flag missing), QC accepted with hook_executed == false.
+        let r1 = send_rpc(
+            &fx.addrs[0].to_string(),
+            &MeshWireRequest::Revoke(cmd.clone()),
+        )
+        .expect("revoke attempt 1");
+        match r1 {
+            MeshWireResponse::Receipt(rcpt) => {
+                assert!(!rcpt.hook_executed, "hook must fail on attempt 1");
+            }
+            other => panic!("expected Receipt, got {other:?}"),
+        }
+
+        // Enable hook and retry the same RevokeCommand -> succeeds with hook_executed == true.
+        fs::write(&flag_path, "ok").expect("create flag");
+        let r2 = send_rpc(
+            &fx.addrs[0].to_string(),
+            &MeshWireRequest::Revoke(cmd.clone()),
+        )
+        .expect("revoke attempt 2");
+        match r2 {
+            MeshWireResponse::Receipt(rcpt) => {
+                assert!(rcpt.hook_executed, "hook must succeed on attempt 2");
+            }
+            other => panic!("expected Receipt, got {other:?}"),
+        }
+        let log = fs::read_to_string(&retry_log).expect("read retry hook log");
+        assert!(log.contains(session));
+
+        // Attempt 3: hook already succeeded, so duplicate RevokeCommand is now rejected.
+        let r3 = send_rpc(&fx.addrs[0].to_string(), &MeshWireRequest::Revoke(cmd))
+            .expect("revoke attempt 3");
+        assert!(
+            matches!(r3, MeshWireResponse::Rejected { .. }),
+            "post-success duplicate revoke must be rejected, got {r3:?}"
+        );
+    }
+
+    #[test]
+    fn paginated_sync_advances_cursor_within_frame_budget() {
+        let fx = ThreeNodeFixture::create("paginated-sync");
+        let _p1 = fx.start_node(0);
+        let _p2 = fx.start_node(1);
+
+        // Create 20 revocations (more than SYNC_MAX_ENTRIES_PER_PAGE = 16) while node-3 is offline.
+        let total_events: u64 = 20;
+        for i in 1..=total_events {
+            let resp = client_trigger(
+                &fx.addrs[0].to_string(),
+                "node-1",
+                &fx.secret_paths[0],
+                &fx.peers_path,
+                i,
+                1,
+                &format!("sess-page-{i:03}"),
+                "paginated-sync-test",
+            )
+            .expect("trigger RPC");
+            assert!(
+                matches!(resp, MeshWireResponse::TriggerResult { .. }),
+                "trigger {i} failed: {resp:?}"
+            );
+        }
+
+        // Verify page 1 of SyncRequest stays within budget and signals has_more == true.
+        let page1 = send_rpc(
+            &fx.addrs[0].to_string(),
+            &MeshWireRequest::SyncRequest { from_wal_seq: 0 },
+        )
+        .expect("sync page 1");
+        let encoded_len = serde_json::to_vec(&page1).unwrap().len();
+        assert!(
+            encoded_len <= SYNC_MAX_PAGE_BYTES,
+            "page 1 encoded size {encoded_len} exceeded budget {SYNC_MAX_PAGE_BYTES}"
+        );
+        match page1 {
+            MeshWireResponse::SyncPayload {
+                entries,
+                qcs,
+                has_more,
+                next_wal_seq,
+                ..
+            } => {
+                assert!(!entries.is_empty());
+                assert!(entries.len() <= SYNC_MAX_ENTRIES_PER_PAGE);
+                assert_eq!(entries.len(), qcs.len());
+                assert!(
+                    has_more,
+                    "expected has_more == true for {total_events} entries"
+                );
+                assert!(next_wal_seq > 0 && next_wal_seq < total_events);
+            }
+            other => panic!("expected SyncPayload, got {other:?}"),
+        }
+
+        // Start node-3 and run pull sync; verify it loops across pages and catches up all 20 QCs.
+        let _p3 = fx.start_node(2);
+        let sync_resp = client_sync(
+            &fx.addrs[2].to_string(),
+            &fx.addrs[0].to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+        )
+        .expect("multi-page sync RPC");
+        match sync_resp {
+            MeshWireResponse::SyncApplied {
+                applied_qcs,
+                current_epoch,
+                wal_len,
+                ..
+            } => {
+                assert_eq!(applied_qcs, total_events as usize);
+                assert_eq!(current_epoch, total_events);
+                assert_eq!(wal_len, total_events as usize);
+            }
+            other => panic!("expected SyncApplied, got {other:?}"),
+        }
     }
 }
