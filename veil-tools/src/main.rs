@@ -159,6 +159,9 @@ enum MeshClientOp {
         session: String,
         #[arg(long)]
         reason: String,
+        /// Optional local signed offline spool file used on quorum failure (preserves fail-closed exit)
+        #[arg(long)]
+        spool_file: Option<PathBuf>,
     },
     /// Send two conflicting signed votes for the same (epoch, seq) to test slashing
     Equivocate {
@@ -234,6 +237,49 @@ enum MeshClientOp {
         target: SocketAddr,
         #[arg(long)]
         peers: PathBuf,
+    },
+    /// Append a hash-chained, Ed25519-signed entry to a local offline audit spool
+    SpoolAppend {
+        #[arg(long)]
+        spool_file: PathBuf,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Verify the hash chain and Ed25519 signatures of an offline audit spool (fail-closed)
+    VerifySpool {
+        #[arg(long)]
+        spool_file: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+    },
+    /// Verify and flush an offline audit spool to the live mesh for delayed 2-of-3 quorum anchoring
+    FlushSpool {
+        #[arg(long)]
+        spool_file: PathBuf,
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long)]
+        node_id: String,
+        #[arg(long)]
+        secret_key: PathBuf,
+        #[arg(long)]
+        peers: PathBuf,
+        #[arg(long)]
+        start_epoch: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        keep_spool: bool,
     },
 }
 
@@ -712,8 +758,9 @@ fn main() -> Result<()> {
                 seq,
                 session,
                 reason,
+                spool_file,
             } => {
-                let resp = active_mesh::client_trigger(
+                let trig_res = active_mesh::client_trigger(
                     &target.to_string(),
                     &node_id,
                     &secret_key,
@@ -722,8 +769,62 @@ fn main() -> Result<()> {
                     seq,
                     &session,
                     &reason,
-                )?;
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                );
+                match (trig_res, spool_file) {
+                    (Ok(resp @ active_mesh::MeshWireResponse::TriggerResult { .. }), _) => {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    (Ok(resp), None) => {
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                    (Err(err), None) => return Err(err),
+                    (Ok(resp), Some(spool_path)) => {
+                        let entry = active_mesh::client_spool_append(
+                            &spool_path,
+                            &node_id,
+                            &secret_key,
+                            &peers,
+                            epoch,
+                            seq,
+                            &session,
+                            &reason,
+                        )?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "quorum_reached": false,
+                                "realtime_status": "UNKNOWN",
+                                "spooled": true,
+                                "mesh_response": resp,
+                                "spool_entry": entry,
+                            }))?
+                        );
+                        anyhow::bail!("quorum not reached; signed entry spooled locally (UNKNOWN)");
+                    }
+                    (Err(err), Some(spool_path)) => {
+                        let entry = active_mesh::client_spool_append(
+                            &spool_path,
+                            &node_id,
+                            &secret_key,
+                            &peers,
+                            epoch,
+                            seq,
+                            &session,
+                            &reason,
+                        )?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "quorum_reached": false,
+                                "realtime_status": "UNKNOWN",
+                                "spooled": true,
+                                "rpc_error": err.to_string(),
+                                "spool_entry": entry,
+                            }))?
+                        );
+                        anyhow::bail!("mesh unreachable; signed entry spooled locally (UNKNOWN)");
+                    }
+                }
             }
             MeshClientOp::Equivocate {
                 target,
@@ -814,6 +915,59 @@ fn main() -> Result<()> {
             MeshClientOp::Status { target, peers } => {
                 let resp = active_mesh::client_status(&target.to_string(), &peers)?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            MeshClientOp::SpoolAppend {
+                spool_file,
+                node_id,
+                secret_key,
+                peers,
+                epoch,
+                seq,
+                session,
+                reason,
+            } => {
+                let entry = active_mesh::client_spool_append(
+                    &spool_file,
+                    &node_id,
+                    &secret_key,
+                    &peers,
+                    epoch,
+                    seq,
+                    &session,
+                    &reason,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+            }
+            MeshClientOp::VerifySpool { spool_file, peers } => {
+                let entries = active_mesh::verify_spool_file(&spool_file, &peers)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verified": true,
+                        "entry_count": entries.len(),
+                        "tip_hash_hex": entries.last().map(|e| e.entry_hash_hex.clone()),
+                    }))?
+                );
+            }
+            MeshClientOp::FlushSpool {
+                spool_file,
+                target,
+                node_id,
+                secret_key,
+                peers,
+                start_epoch,
+                keep_spool,
+            } => {
+                let report = active_mesh::client_flush_spool(
+                    &spool_file,
+                    &target.to_string(),
+                    &node_id,
+                    &secret_key,
+                    &peers,
+                    start_epoch,
+                    keep_spool,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
             }
         },
     }
