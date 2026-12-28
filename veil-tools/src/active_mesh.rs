@@ -44,6 +44,7 @@ const DOMAIN_VOTE: &[u8] = b"VEIL_MESH_VOTE_V1\n";
 const DOMAIN_RECEIPT: &[u8] = b"VEIL_MESH_RECEIPT_V1\n";
 const DOMAIN_SYNC_PULL: &[u8] = b"VEIL_MESH_SYNC_PULL_V1\n";
 const DOMAIN_WAL_ENTRY: &[u8] = b"VEIL_MESH_WAL_ENTRY_V1\n";
+const DOMAIN_SPOOL_ENTRY: &[u8] = b"VEIL_MESH_SPOOL_ENTRY_V1\n";
 
 /// Transport-only TLS 1.3 verifier.
 ///
@@ -2029,6 +2030,312 @@ pub fn client_status(target: &str, peers_path: &Path) -> Result<MeshWireResponse
     send_rpc(target, &MeshWireRequest::Status)
 }
 
+/// Domain-separated, hash-chained, Ed25519-signed offline audit spool entry.
+///
+/// Created when a mesh partition prevents immediate 2-of-3 quorum (`S5`/`S6`),
+/// preserving honest `UNKNOWN` during the partition while enabling cryptographically
+/// verifiable delayed quorum anchoring once connectivity heals.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignedSpoolEntry {
+    pub spool_seq: u64,
+    pub prev_hash_hex: String,
+    pub cluster_id: String,
+    pub origin_node: String,
+    pub original_epoch: u64,
+    pub original_seq: u64,
+    pub target_session: String,
+    pub reason: String,
+    pub recorded_at_ms: u64,
+    pub entry_hash_hex: String,
+    pub signature_hex: String,
+}
+
+impl SignedSpoolEntry {
+    pub fn canonical_body_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(DOMAIN_SPOOL_ENTRY);
+        out.extend_from_slice(&self.spool_seq.to_be_bytes());
+        push_len_prefixed(&mut out, self.prev_hash_hex.as_bytes());
+        push_len_prefixed(&mut out, self.cluster_id.as_bytes());
+        push_len_prefixed(&mut out, self.origin_node.as_bytes());
+        out.extend_from_slice(&self.original_epoch.to_be_bytes());
+        out.extend_from_slice(&self.original_seq.to_be_bytes());
+        push_len_prefixed(&mut out, self.target_session.as_bytes());
+        push_len_prefixed(&mut out, self.reason.as_bytes());
+        out.extend_from_slice(&self.recorded_at_ms.to_be_bytes());
+        out
+    }
+
+    pub fn compute_entry_hash_hex(&self) -> String {
+        sha256_hex(&self.canonical_body_bytes())
+    }
+
+    pub fn sign(&mut self, kp: &Ed25519KeyPair) {
+        self.entry_hash_hex = self.compute_entry_hash_hex();
+        let mut sig_input = self.canonical_body_bytes();
+        push_len_prefixed(&mut sig_input, self.entry_hash_hex.as_bytes());
+        let sig = kp.sign(&sig_input);
+        self.signature_hex = encode_hex(sig.as_ref());
+    }
+
+    pub fn verify(&self, peers: &MeshPeersConfig) -> Result<()> {
+        if self.cluster_id != peers.cluster_id {
+            bail!(
+                "spool entry cluster_id '{}' != peers cluster_id '{}'",
+                self.cluster_id,
+                peers.cluster_id
+            );
+        }
+        let expected_hash = self.compute_entry_hash_hex();
+        if self.entry_hash_hex != expected_hash {
+            bail!(
+                "spool entry tamper detected at spool_seq {}: entry_hash mismatch",
+                self.spool_seq
+            );
+        }
+        let pk = peers.pubkey_for(&self.origin_node)?;
+        let sig = decode_hex_fixed::<64>(&self.signature_hex)
+            .context("decode spool entry Ed25519 signature")?;
+        let mut sig_input = self.canonical_body_bytes();
+        push_len_prefixed(&mut sig_input, self.entry_hash_hex.as_bytes());
+        UnparsedPublicKey::new(&ED25519, &pk)
+            .verify(&sig_input, &sig)
+            .map_err(|_| {
+                anyhow!(
+                    "invalid spool entry Ed25519 signature at spool_seq {} from '{}'",
+                    self.spool_seq,
+                    self.origin_node
+                )
+            })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlushedSpoolResult {
+    pub spool_seq: u64,
+    pub spool_entry_hash_hex: String,
+    pub original_epoch: u64,
+    pub original_seq: u64,
+    pub committed_epoch: u64,
+    pub target_session: String,
+    pub delayed_quorum: bool,
+    pub qc: QuorumCertificate,
+    pub receipts: Vec<ContainmentReceipt>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FlushSpoolReport {
+    pub spool_path: String,
+    pub verified_entries: usize,
+    pub flushed_entries: usize,
+    pub cleared_spool: bool,
+    pub results: Vec<FlushedSpoolResult>,
+}
+
+/// Read and cryptographically verify every entry and hash-chain link in an offline spool file.
+/// Fails closed on any malformed JSON, broken hash chain, non-contiguous seq, or bad signature.
+pub fn verify_spool_file(spool_path: &Path, peers_path: &Path) -> Result<Vec<SignedSpoolEntry>> {
+    let peers = MeshPeersConfig::load_and_validate(peers_path)?;
+    if !spool_path.exists() {
+        return Ok(Vec::new());
+    }
+    let f = fs::File::open(spool_path)
+        .with_context(|| format!("open spool file {}", spool_path.display()))?;
+    let reader = BufReader::new(f);
+    let mut entries = Vec::new();
+    let mut expected_seq = 1u64;
+    let mut expected_prev = "00".repeat(32);
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.with_context(|| format!("read spool line {}", line_idx + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: SignedSpoolEntry = serde_json::from_str(trimmed)
+            .with_context(|| format!("parse spool JSON at line {}", line_idx + 1))?;
+        if entry.spool_seq != expected_seq {
+            bail!(
+                "spool sequence gap/mismatch at line {}: got {}, expected {}",
+                line_idx + 1,
+                entry.spool_seq,
+                expected_seq
+            );
+        }
+        if entry.prev_hash_hex != expected_prev {
+            bail!(
+                "spool hash chain broken at spool_seq {}: prev_hash mismatch",
+                entry.spool_seq
+            );
+        }
+        entry.verify(&peers)?;
+        expected_prev = entry.entry_hash_hex.clone();
+        expected_seq += 1;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// Append a domain-separated, hash-chained, Ed25519-signed entry to the local offline spool.
+/// Verifies existing spool entries fail-closed before appending.
+#[allow(clippy::too_many_arguments)]
+pub fn client_spool_append(
+    spool_path: &Path,
+    node_id: &str,
+    secret_key: &Path,
+    peers_path: &Path,
+    original_epoch: u64,
+    original_seq: u64,
+    session: &str,
+    reason: &str,
+) -> Result<SignedSpoolEntry> {
+    let peers = MeshPeersConfig::load_and_validate(peers_path)?;
+    let _ = peers.pubkey_for(node_id)?;
+    let kp = load_secret_keypair(secret_key)?;
+
+    if let Some(parent) = spool_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let existing = verify_spool_file(spool_path, peers_path)?;
+    let (next_seq, prev_hash_hex) = match existing.last() {
+        Some(last) => (last.spool_seq + 1, last.entry_hash_hex.clone()),
+        None => (1, "00".repeat(32)),
+    };
+
+    let mut entry = SignedSpoolEntry {
+        spool_seq: next_seq,
+        prev_hash_hex,
+        cluster_id: peers.cluster_id,
+        origin_node: node_id.to_string(),
+        original_epoch,
+        original_seq,
+        target_session: session.to_string(),
+        reason: reason.to_string(),
+        recorded_at_ms: now_unix_ms(),
+        entry_hash_hex: String::new(),
+        signature_hex: String::new(),
+    };
+    entry.sign(&kp);
+
+    let line = serde_json::to_string(&entry)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(spool_path)
+        .with_context(|| format!("open spool file for append {}", spool_path.display()))?;
+    writeln!(f, "{line}")?;
+    f.sync_data()?;
+    Ok(entry)
+}
+
+/// Fail-closed verify an offline spool file and anchor every pending entry to the live mesh
+/// with strictly monotonic epochs, returning verified 2-of-3 Ed25519 QuorumCertificates.
+#[allow(clippy::too_many_arguments)]
+pub fn client_flush_spool(
+    spool_path: &Path,
+    target: &str,
+    node_id: &str,
+    secret_key: &Path,
+    peers_path: &Path,
+    start_epoch: Option<u64>,
+    keep_spool: bool,
+) -> Result<FlushSpoolReport> {
+    let entries = verify_spool_file(spool_path, peers_path)?;
+    if entries.is_empty() {
+        return Ok(FlushSpoolReport {
+            spool_path: spool_path.display().to_string(),
+            verified_entries: 0,
+            flushed_entries: 0,
+            cleared_spool: false,
+            results: Vec::new(),
+        });
+    }
+
+    let current_epoch = match client_status(target, peers_path)? {
+        MeshWireResponse::Status(st) => st.current_epoch,
+        other => bail!("unexpected response to status before spool flush: {other:?}"),
+    };
+    let mut next_epoch = current_epoch
+        .saturating_add(1)
+        .max(start_epoch.unwrap_or(1));
+
+    let mut results = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let tagged_reason = format!(
+            "delayed_spool:orig_epoch={}:orig_seq={}:hash={}:{}",
+            entry.original_epoch,
+            entry.original_seq,
+            &entry.entry_hash_hex[..16],
+            entry.reason
+        );
+        let resp = client_trigger(
+            target,
+            node_id,
+            secret_key,
+            peers_path,
+            next_epoch,
+            1,
+            &entry.target_session,
+            &tagged_reason,
+        )?;
+        match resp {
+            MeshWireResponse::TriggerResult { qc, receipts } => {
+                results.push(FlushedSpoolResult {
+                    spool_seq: entry.spool_seq,
+                    spool_entry_hash_hex: entry.entry_hash_hex.clone(),
+                    original_epoch: entry.original_epoch,
+                    original_seq: entry.original_seq,
+                    committed_epoch: next_epoch,
+                    target_session: entry.target_session.clone(),
+                    delayed_quorum: true,
+                    qc,
+                    receipts,
+                });
+                next_epoch = next_epoch.saturating_add(1);
+            }
+            MeshWireResponse::Rejected { reason } => {
+                bail!(
+                    "mesh rejected delayed spool entry spool_seq={} at epoch {}: {}",
+                    entry.spool_seq,
+                    next_epoch,
+                    reason
+                );
+            }
+            other => {
+                bail!(
+                    "unexpected mesh response flushing spool_seq={}: {:?}",
+                    entry.spool_seq,
+                    other
+                );
+            }
+        }
+    }
+
+    let cleared_spool = if !keep_spool && spool_path.exists() {
+        fs::remove_file(spool_path)
+            .with_context(|| format!("remove flushed spool file {}", spool_path.display()))?;
+        true
+    } else {
+        false
+    };
+
+    Ok(FlushSpoolReport {
+        spool_path: spool_path.display().to_string(),
+        verified_entries: entries.len(),
+        flushed_entries: results.len(),
+        cleared_spool,
+        results,
+    })
+}
+
 fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> Result<()> {
     if payload.is_empty() || payload.len() > MAX_FRAME_BYTES {
         bail!(
@@ -3000,5 +3307,110 @@ mod tests {
             err_b.is_err(),
             "client_trigger must reject forged receipt signature, got {err_b:?}"
         );
+    }
+
+    #[test]
+    fn lv24_offline_spool_delayed_quorum_recovery_and_tamper_rejection() {
+        let fx = ThreeNodeFixture::create("lv24-spool");
+        // Start only node-1 (partitioned: 1 of 3 online -> quorum impossible).
+        let _p1 = fx.start_node(0);
+        let spool_path = fx.dir.join("offline-audit-spool.jsonl");
+
+        // During partition, live trigger fails quorum honestly.
+        let part_resp = client_trigger(
+            &fx.addrs[0].to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            1,
+            1,
+            "sess-partition-batch-1",
+            "audit-during-partition",
+        )
+        .expect("trigger RPC returns Rejected during partition");
+        assert!(
+            matches!(part_resp, MeshWireResponse::Rejected { .. }),
+            "1-of-3 partition must reject quorum honestly, got {part_resp:?}"
+        );
+
+        // Append two signed, hash-chained spool entries during partition.
+        let e1 = client_spool_append(
+            &spool_path,
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            1,
+            1,
+            "sess-partition-batch-1",
+            "audit-during-partition",
+        )
+        .expect("spool append 1");
+        let e2 = client_spool_append(
+            &spool_path,
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            2,
+            1,
+            "sess-partition-batch-2",
+            "audit-during-partition-2",
+        )
+        .expect("spool append 2");
+        assert_eq!(e1.spool_seq, 1);
+        assert_eq!(e2.spool_seq, 2);
+        assert_eq!(e2.prev_hash_hex, e1.entry_hash_hex);
+
+        // NC-7: Tampering with a copy of the spool MUST fail-closed before touching the mesh!
+        let tampered_path = fx.dir.join("tampered-spool.jsonl");
+        let raw_spool = fs::read_to_string(&spool_path).unwrap();
+        let tampered = raw_spool.replace("sess-partition-batch-1", "sess-tampered-batch-1");
+        fs::write(&tampered_path, tampered).unwrap();
+        assert!(
+            verify_spool_file(&tampered_path, &fx.peers_path).is_err(),
+            "NC-7: tampered spool entry must be rejected fail-closed"
+        );
+        assert!(
+            client_flush_spool(
+                &tampered_path,
+                &fx.addrs[0].to_string(),
+                "node-1",
+                &fx.secret_paths[0],
+                &fx.peers_path,
+                None,
+                true,
+            )
+            .is_err(),
+            "NC-7: flushing tampered spool must fail closed"
+        );
+
+        // Partition heals: node-2 & node-3 come back online.
+        let _p2 = fx.start_node(1);
+        let _p3 = fx.start_node(2);
+
+        // Flush valid signed spool -> commits real 2-of-3/3-of-3 Ed25519 QCs!
+        let report = client_flush_spool(
+            &spool_path,
+            &fx.addrs[0].to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            None,
+            false,
+        )
+        .expect("flush spool after partition heals");
+        assert_eq!(report.verified_entries, 2);
+        assert_eq!(report.flushed_entries, 2);
+        assert!(report.cleared_spool);
+        assert!(!spool_path.exists());
+        assert!(report.results.iter().all(|r| r.delayed_quorum));
+        assert!(report.results.iter().all(|r| r.qc.votes.len() >= 2));
+
+        let peers_cfg = MeshPeersConfig::load_and_validate(&fx.peers_path).unwrap();
+        for res in &report.results {
+            assert!(res.qc.verify(&peers_cfg).unwrap() >= 2);
+            for r in &res.receipts {
+                r.verify(&peers_cfg).expect("verify delayed receipt");
+            }
+        }
     }
 }
