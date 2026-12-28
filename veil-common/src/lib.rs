@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod bft;
+
 /// コンセンサスによって共有されるピアの信頼状態
 /// - `0`: Blocked / Untrusted (`XDP_DROP`)
 /// - `1`: Trusted (`XDP_PASS`)
