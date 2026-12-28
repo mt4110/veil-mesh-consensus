@@ -233,6 +233,12 @@ pub struct AlertEvent {
     pub reason: String,
     pub issued_at_ms: u64,
     pub signature_hex: String,
+    /// Optional signed offline spool proof carried on Lv 24/25.1 delayed-quorum anchoring.
+    /// When `Some`, every voting peer independently verifies the spool entry's Ed25519
+    /// signature, entry hash, cluster_id, and target_session before issuing a vote.
+    /// Omitted on normal realtime alerts for 100% wire compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool_proof: Option<SignedSpoolEntry>,
 }
 
 impl AlertEvent {
@@ -247,6 +253,9 @@ impl AlertEvent {
         push_len_prefixed(&mut out, self.target_session.as_bytes());
         push_len_prefixed(&mut out, self.reason.as_bytes());
         out.extend_from_slice(&self.issued_at_ms.to_be_bytes());
+        if let Some(ref proof) = self.spool_proof {
+            push_len_prefixed(&mut out, proof.entry_hash_hex.as_bytes());
+        }
         out
     }
 
@@ -265,7 +274,24 @@ impl AlertEvent {
                     "invalid alert Ed25519 signature from '{}'",
                     self.origin_node
                 )
-            })
+            })?;
+        if let Some(ref proof) = self.spool_proof {
+            proof
+                .verify(peers)
+                .context("peer-side delayed spool proof verification failed")?;
+            if proof.target_session != self.target_session {
+                bail!(
+                    "spool proof target_session '{}' != alert target_session '{}'",
+                    proof.target_session,
+                    self.target_session
+                );
+            }
+            let expected_hash_tag = format!("hash={}", proof.entry_hash_hex);
+            if !self.reason.contains(&expected_hash_tag) {
+                bail!("delayed spool alert reason does not bind full 256-bit spool entry hash");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1843,6 +1869,23 @@ pub fn client_trigger(
     session: &str,
     reason: &str,
 ) -> Result<MeshWireResponse> {
+    client_trigger_with_spool_proof(
+        target, node_id, secret_key, peers_path, epoch, seq, session, reason, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn client_trigger_with_spool_proof(
+    target: &str,
+    node_id: &str,
+    secret_key: &Path,
+    peers_path: &Path,
+    epoch: u64,
+    seq: u64,
+    session: &str,
+    reason: &str,
+    spool_proof: Option<SignedSpoolEntry>,
+) -> Result<MeshWireResponse> {
     let peers = MeshPeersConfig::load_and_validate(peers_path)?;
     let kp = load_secret_keypair(secret_key)?;
     let nonce_hex = random_nonce_hex()?;
@@ -1857,6 +1900,7 @@ pub fn client_trigger(
         reason: reason.to_string(),
         issued_at_ms: now_unix_ms(),
         signature_hex: String::new(),
+        spool_proof,
     };
     alert.sign(&kp);
     let resp = send_rpc(target, &MeshWireRequest::Alert(alert))?;
@@ -2000,6 +2044,7 @@ pub fn client_replay(
         reason: "replay-probe".to_string(),
         issued_at_ms: now_unix_ms(),
         signature_hex: String::new(),
+        spool_proof: None,
     };
     alert.sign(&kp);
     send_rpc(target, &MeshWireRequest::Alert(alert))
@@ -2177,8 +2222,99 @@ pub fn verify_spool_file(spool_path: &Path, peers_path: &Path) -> Result<Vec<Sig
     Ok(entries)
 }
 
+/// Exclusive advisory lock file guard (`O_CREAT | O_EXCL`) protecting offline spool
+/// appends and flushes against concurrent hash-chain corruption with zero `unsafe`.
+struct SpoolLockGuard {
+    lock_path: PathBuf,
+}
+
+impl SpoolLockGuard {
+    fn acquire(spool_path: &Path) -> Result<Self> {
+        if let Some(parent) = spool_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut lock_os = spool_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "pid={}", std::process::id());
+                    return Ok(Self { lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        bail!("timed out waiting for spool lock {}", lock_path.display());
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("acquire spool lock {}", lock_path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SpoolLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn spool_flushed_state_path(spool_path: &Path) -> PathBuf {
+    let mut os = spool_path.as_os_str().to_os_string();
+    os.push(".flushed.json");
+    PathBuf::from(os)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SpoolFlushedCheckpoint {
+    /// Maps `spool_seq` -> `(entry_hash_hex, committed_epoch)` for idempotent crash-safe resume.
+    committed: BTreeMap<u64, (String, u64)>,
+}
+
+fn load_spool_checkpoint(path: &Path) -> Result<SpoolFlushedCheckpoint> {
+    if !path.exists() {
+        return Ok(SpoolFlushedCheckpoint::default());
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read spool checkpoint {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("parse spool checkpoint {}", path.display()))
+}
+
+fn save_spool_checkpoint_atomic(path: &Path, cp: &SpoolFlushedCheckpoint) -> Result<()> {
+    let tmp = path.with_extension(format!("pid{}.tmp", std::process::id()));
+    let body = serde_json::to_string_pretty(cp)?;
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .with_context(|| format!("create spool checkpoint tmp {}", tmp.display()))?;
+        f.write_all(body.as_bytes())?;
+        f.sync_data()?;
+    }
+    fs::rename(&tmp, path)
+        .with_context(|| format!("atomic rename spool checkpoint {}", path.display()))?;
+    Ok(())
+}
+
 /// Append a domain-separated, hash-chained, Ed25519-signed entry to the local offline spool.
-/// Verifies existing spool entries fail-closed before appending.
+/// Acquires an exclusive lock file and verifies existing spool entries fail-closed before appending.
+///
+/// NOTE (Threat Model): An offline local spool provides network-partition resilience and
+/// tamper/corruption detection on recovery, NOT non-repudiation against a compromised host
+/// holding the local signing key (which could delete or truncate an unanchored local file).
 #[allow(clippy::too_many_arguments)]
 pub fn client_spool_append(
     spool_path: &Path,
@@ -2193,12 +2329,8 @@ pub fn client_spool_append(
     let peers = MeshPeersConfig::load_and_validate(peers_path)?;
     let _ = peers.pubkey_for(node_id)?;
     let kp = load_secret_keypair(secret_key)?;
+    let _lock = SpoolLockGuard::acquire(spool_path)?;
 
-    if let Some(parent) = spool_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
     let existing = verify_spool_file(spool_path, peers_path)?;
     let (next_seq, prev_hash_hex) = match existing.last() {
         Some(last) => (last.spool_seq + 1, last.entry_hash_hex.clone()),
@@ -2237,7 +2369,8 @@ pub fn client_spool_append(
 }
 
 /// Fail-closed verify an offline spool file and anchor every pending entry to the live mesh
-/// with strictly monotonic epochs, returning verified 2-of-3 Ed25519 QuorumCertificates.
+/// with strictly monotonic epochs, peer-side `SignedSpoolEntry` cryptographic verification,
+/// full 256-bit spool hash binding, and crash-safe idempotent checkpointing.
 #[allow(clippy::too_many_arguments)]
 pub fn client_flush_spool(
     spool_path: &Path,
@@ -2248,8 +2381,13 @@ pub fn client_flush_spool(
     start_epoch: Option<u64>,
     keep_spool: bool,
 ) -> Result<FlushSpoolReport> {
+    let _lock = SpoolLockGuard::acquire(spool_path)?;
     let entries = verify_spool_file(spool_path, peers_path)?;
+    let cp_path = spool_flushed_state_path(spool_path);
     if entries.is_empty() {
+        if !keep_spool && cp_path.exists() {
+            let _ = fs::remove_file(&cp_path);
+        }
         return Ok(FlushSpoolReport {
             spool_path: spool_path.display().to_string(),
             verified_entries: 0,
@@ -2259,6 +2397,7 @@ pub fn client_flush_spool(
         });
     }
 
+    let mut checkpoint = load_spool_checkpoint(&cp_path)?;
     let current_epoch = match client_status(target, peers_path)? {
         MeshWireResponse::Status(st) => st.current_epoch,
         other => bail!("unexpected response to status before spool flush: {other:?}"),
@@ -2269,14 +2408,22 @@ pub fn client_flush_spool(
 
     let mut results = Vec::with_capacity(entries.len());
     for entry in &entries {
+        if let Some((prev_hash, _prev_epoch)) = checkpoint.committed.get(&entry.spool_seq) {
+            if prev_hash == &entry.entry_hash_hex {
+                // Already durably committed in a prior interrupted flush; skip idempotently.
+                continue;
+            }
+            bail!(
+                "spool checkpoint hash mismatch at spool_seq {}: possible spool tampering",
+                entry.spool_seq
+            );
+        }
+
         let tagged_reason = format!(
             "delayed_spool:orig_epoch={}:orig_seq={}:hash={}:{}",
-            entry.original_epoch,
-            entry.original_seq,
-            &entry.entry_hash_hex[..16],
-            entry.reason
+            entry.original_epoch, entry.original_seq, entry.entry_hash_hex, entry.reason
         );
-        let resp = client_trigger(
+        let resp = client_trigger_with_spool_proof(
             target,
             node_id,
             secret_key,
@@ -2285,9 +2432,14 @@ pub fn client_flush_spool(
             1,
             &entry.target_session,
             &tagged_reason,
+            Some(entry.clone()),
         )?;
         match resp {
             MeshWireResponse::TriggerResult { qc, receipts } => {
+                checkpoint
+                    .committed
+                    .insert(entry.spool_seq, (entry.entry_hash_hex.clone(), next_epoch));
+                save_spool_checkpoint_atomic(&cp_path, &checkpoint)?;
                 results.push(FlushedSpoolResult {
                     spool_seq: entry.spool_seq,
                     spool_entry_hash_hex: entry.entry_hash_hex.clone(),
@@ -2322,6 +2474,7 @@ pub fn client_flush_spool(
     let cleared_spool = if !keep_spool && spool_path.exists() {
         fs::remove_file(spool_path)
             .with_context(|| format!("remove flushed spool file {}", spool_path.display()))?;
+        let _ = fs::remove_file(&cp_path);
         true
     } else {
         false
@@ -2829,6 +2982,7 @@ mod tests {
                 reason: "test".to_string(),
                 issued_at_ms: now_unix_ms(),
                 signature_hex: String::new(),
+                spool_proof: None,
             };
             alert_a.sign(&kp1);
 
@@ -2855,6 +3009,7 @@ mod tests {
             reason: "test".to_string(),
             issued_at_ms: now_unix_ms(),
             signature_hex: String::new(),
+            spool_proof: None,
         };
         alert_b.sign(&kp1);
 
@@ -3412,5 +3567,123 @@ mod tests {
                 r.verify(&peers_cfg).expect("verify delayed receipt");
             }
         }
+    }
+
+    #[test]
+    fn lv25_1_peer_rejects_forged_spool_proof_and_spool_lock_is_concurrency_safe() {
+        let fx = ThreeNodeFixture::create("lv25-1-spool-hardening");
+        let _p1 = fx.start_node(0);
+        let _p2 = fx.start_node(1);
+        let _p3 = fx.start_node(2);
+
+        // 1. Concurrent 4-thread appends must serialize cleanly via SpoolLockGuard.
+        let spool_path = fx.dir.join("concurrent-spool.jsonl");
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let sp = spool_path.clone();
+            let sk = fx.secret_paths[0].clone();
+            let pp = fx.peers_path.clone();
+            handles.push(thread::spawn(move || {
+                for j in 0..3usize {
+                    client_spool_append(
+                        &sp,
+                        "node-1",
+                        &sk,
+                        &pp,
+                        (tid * 10 + j + 1) as u64,
+                        1,
+                        &format!("sess-conc-{tid}-{j}"),
+                        "concurrent-audit",
+                    )
+                    .expect("concurrent spool append");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("join thread");
+        }
+        let verified =
+            verify_spool_file(&spool_path, &fx.peers_path).expect("verify concurrent spool");
+        assert_eq!(verified.len(), 12);
+
+        // 2. Peer-side VoteRequest MUST independently reject a forged/tampered SignedSpoolEntry.
+        let kp1 = load_secret_keypair(&fx.secret_paths[0]).expect("load kp1");
+        let mut forged_entry = verified[0].clone();
+        forged_entry.reason = "tampered-reason-after-signing".to_string();
+        let mut forged_alert = AlertEvent {
+            alert_id: "forged-spool-alert".to_string(),
+            origin_node: "node-1".to_string(),
+            epoch: 100,
+            seq: 1,
+            nonce_hex: random_nonce_hex().unwrap(),
+            target_session: forged_entry.target_session.clone(),
+            reason: format!(
+                "delayed_spool:orig_epoch=1:orig_seq=1:hash={}:forged",
+                forged_entry.entry_hash_hex
+            ),
+            issued_at_ms: now_unix_ms(),
+            signature_hex: String::new(),
+            spool_proof: Some(forged_entry),
+        };
+        forged_alert.sign(&kp1);
+        let peer_resp = send_rpc(
+            &fx.addrs[1].to_string(),
+            &MeshWireRequest::VoteRequest(forged_alert),
+        )
+        .expect("send forged VoteRequest to peer");
+        assert!(
+            matches!(peer_resp, MeshWireResponse::Rejected { .. }),
+            "remote peer must reject tampered spool_proof independently, got {peer_resp:?}"
+        );
+
+        // 3. Crash-safe idempotent flush: pre-populate checkpoint for seq=1 and flush with keep_spool=true,
+        // then flush again with keep_spool=false -> seq=1 is skipped and no duplicate commits occur.
+        let idemp_spool = fx.dir.join("idemp-spool.jsonl");
+        let e1 = client_spool_append(
+            &idemp_spool,
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            1,
+            1,
+            "sess-idemp-1",
+            "idemp-1",
+        )
+        .unwrap();
+        let _e2 = client_spool_append(
+            &idemp_spool,
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            2,
+            1,
+            "sess-idemp-2",
+            "idemp-2",
+        )
+        .unwrap();
+        let cp_path = spool_flushed_state_path(&idemp_spool);
+        let mut cp = SpoolFlushedCheckpoint::default();
+        cp.committed.insert(1, (e1.entry_hash_hex.clone(), 5));
+        save_spool_checkpoint_atomic(&cp_path, &cp).unwrap();
+
+        let report = client_flush_spool(
+            &idemp_spool,
+            &fx.addrs[0].to_string(),
+            "node-1",
+            &fx.secret_paths[0],
+            &fx.peers_path,
+            Some(10),
+            false,
+        )
+        .expect("idempotent resume flush");
+        assert_eq!(report.verified_entries, 2);
+        assert_eq!(
+            report.flushed_entries, 1,
+            "already-checkpointed seq=1 must be skipped"
+        );
+        assert_eq!(report.results[0].spool_seq, 2);
+        assert!(report.cleared_spool);
+        assert!(!idemp_spool.exists());
+        assert!(!cp_path.exists());
     }
 }
